@@ -191,3 +191,80 @@ it('注入遇壓縮且重注放不下整份 reference：壓縮後首批仍有筆
   expect(request.filter(message => JSON.stringify(message).includes('以下依目前觀察到的技術特徵自動附上'))).toHaveLength(1);
   expect(JSON.stringify(request)).toContain(JSON.stringify(reference).slice(1, -1));
 });
+
+it('新增三條規則：命中後各注入一份對應 reference，下一請求收到正文', async () => {
+  const CALLBACK_PROFILE = { deployment: { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener' } } };
+  const cases = [
+    {
+      ruleId: 'race-condition-exploit', item: 'web-exploitation/references/race-condition.md', heading: '# 競態條件檢驗與並發請求（Race Condition / TOCTOU）',
+      material: '7 11 13 29 40\n# TOCTOU: race condition between balance check and coupon redeem\n', callback: false
+    },
+    {
+      ruleId: 'jvm-file-write-exec', item: 'web-exploitation/references/file-write-to-exec.md', heading: '# 檔案寫入升級為程式碼執行（File Write → Code Execution）',
+      material: '7 11 13 29 40\n# JarFile jar = new JarFile(path); URLClassLoader loader; NoClassDefFoundError after jar 覆寫\n', callback: false
+    },
+    {
+      ruleId: 'callback-exfil-and-flag-enum', item: 'web-exploitation/references/post-rce-and-host-boundary.md', heading: '# Web 執行後的主機邊界與本機提權',
+      material: '7 11 13 29 40\n', callback: true
+    }
+  ];
+  for (const testCase of cases) {
+    const { received, view } = await runWithMaterial(request => {
+      if (!calledTools(request).length) {
+        return testCase.callback ? call('ctf_callback_create', { protocol: 'http' }) : call('ctf_workspace_read', { path: 'materials/numbers.txt' });
+      }
+      return { text: '停止' };
+    }, testCase.material, { budget: { maxContinuations: 0 }, ...(testCase.callback ? { profile: CALLBACK_PROFILE } : {}) });
+
+    const injects = view.events.filter(event => event.type === 'retrieval.inject' && event.trigger === 'tool_fingerprint');
+    expect(injects, testCase.ruleId).toHaveLength(1);
+    expect(injects[0]).toMatchObject({ source: 'skill', item: testCase.item, ruleId: testCase.ruleId, message: expect.any(String) });
+    const sent = view.events.filter(event => event.type === 'message.sent' && event.message === injects[0]!.message);
+    expect(sent, testCase.ruleId).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ kind: 'skill-route' });
+    const delivery = view.events.filter(event => event.type === 'message.delivered' && event.message === injects[0]!.message);
+    expect(delivery, testCase.ruleId).toHaveLength(1);
+    expect(delivery[0]!.request).toBe(2);
+    const body = JSON.stringify(received[1]!.body.messages);
+    expect(body).toContain(`### ${testCase.item}`);
+    expect(body).toContain(JSON.stringify(testCase.heading).slice(1, -1));
+    // 路由結果不保存原始匹配片段。
+    expect(JSON.stringify(injects[0])).not.toContain('TOCTOU');
+  }
+});
+
+it('第二批兩條規則：命中後各注入一份對應 reference，下一請求收到正文', async () => {
+  const cases = [
+    {
+      ruleId: 'auth-account-takeover', item: 'web-exploitation/references/auth-and-account-flows.md',
+      heading: '# 認證流程、帳號復原與速率限制觀測（Auth & Account Flows）',
+      material: '7 11 13 29 40\n# reset_token = issue_reset_token(user); failed_attempts += 1\n', snippet: 'reset_token'
+    },
+    {
+      ruleId: 'business-logic-workflow', item: 'web-exploitation/references/business-logic-flaws.md',
+      heading: '# 業務邏輯、工作流程狀態機與跨步不變量（Business Logic Flaws）',
+      material: '7 11 13 29 40\n# if order_status != "paid" and current_step < 3: apply_coupon(cart, promo_code)\n', snippet: 'order_status'
+    }
+  ];
+  for (const testCase of cases) {
+    const { received, view } = await runWithMaterial(request => {
+      if (!calledTools(request).length) return call('ctf_workspace_read', { path: 'materials/numbers.txt' });
+      return { text: '停止' };
+    }, testCase.material, { budget: { maxContinuations: 0 } });
+
+    const injects = view.events.filter(event => event.type === 'retrieval.inject' && event.trigger === 'tool_fingerprint');
+    expect(injects, testCase.ruleId).toHaveLength(1);
+    expect(injects[0]).toMatchObject({ source: 'skill', item: testCase.item, ruleId: testCase.ruleId, message: expect.any(String) });
+    const sent = view.events.filter(event => event.type === 'message.sent' && event.message === injects[0]!.message);
+    expect(sent, testCase.ruleId).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ kind: 'skill-route' });
+    const delivery = view.events.filter(event => event.type === 'message.delivered' && event.message === injects[0]!.message);
+    expect(delivery, testCase.ruleId).toHaveLength(1);
+    expect(delivery[0]!.request).toBe(2);
+    const body = JSON.stringify(received[1]!.body.messages);
+    expect(body).toContain(`### ${testCase.item}`);
+    expect(body).toContain(JSON.stringify(testCase.heading).slice(1, -1));
+    // 路由結果不保存原始匹配片段。
+    expect(JSON.stringify(injects[0])).not.toContain(testCase.snippet);
+  }
+});

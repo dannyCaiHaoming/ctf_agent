@@ -1,10 +1,13 @@
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { launch } from '../../apps/launcher/src/launch.js';
 import { Experience, Notes } from '../../apps/launcher/src/memory.js';
 import { createRedactor, loadTrace, Trace } from '../../apps/launcher/src/trace.js';
 import { offlineTask, solvingModel, unfinishedModel } from '../../fixtures/offline-task.js';
+import { calledTools, systemText, type ChatRequest, type ScriptedReply } from '../../fixtures/scripted-model.js';
 import { allFiles, call, offlineRun } from '../helpers/run.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
 
@@ -31,6 +34,86 @@ it('每個角色只拿得到自己的工具；預設關閉的能力不會出現�
   expect(solver.every(name => /^(ctf_|skill$)/.test(name))).toBe(true);
   expect(solver.filter(name => /http|callback/.test(name))).toEqual([]);
   expect(JSON.stringify(received[0]!.body.tools)).not.toContain('wait_ms');
+});
+
+const isBranch = (request: ChatRequest) => systemText(request).includes('角色：branch');
+const branchRun = (name: string) => call('ctf_solver_branch_run', { branches: [{ name, hypothesis: '假設', focus: '焦點' }] });
+const branchReport = () => call('ctf_branch_report', { status: 'inconclusive', summary: '完成', findings: [] });
+
+/** 授權目標替身：記下每個請求的方法、路徑與 cookie；`/login` 設定 cookie。 */
+async function cookieTarget() {
+  const seen: { method: string; path: string; cookie: string }[] = [];
+  const server = createServer((request, response) => {
+    seen.push({ method: request.method!, path: request.url!, cookie: request.headers.cookie ?? '' });
+    response.writeHead(200, request.url === '/login' ? { 'set-cookie': 'sid=branch-a; Path=/' } : {});
+    response.end('ok');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  temp.register(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const challenges = join(temp.tempDir('target-'), 'challenges.json');
+  writeFileSync(challenges, JSON.stringify({ challenges: [{ id: 'offline-sum', statement: '授權目標', materials: [], target: { protocol: 'http', url: `${url}/` } }] }));
+  return { url, seen, challenges };
+}
+
+it('預設不啟用分支：lead 沒有 ctf_solver_branch_run', async () => {
+  const { received } = await offlineRun(temp, () => ({ text: '停止' }));
+  expect(received[0]!.body.tools!.map(t => t.function.name)).not.toContain('ctf_solver_branch_run');
+});
+
+it('唯讀分支只有自己的工具；lead 專屬呼叫不執行；HTTP 只有 GET／HEAD／OPTIONS 且沒有請求主體', async () => {
+  const target = await cookieTarget();
+  const forbidden = ['ctf_package_publish', 'ctf_package_read', 'ctf_verify_candidate', 'ctf_completion_request', 'ctf_solver_branch_run', 'ctf_note_write', 'ctf_exploration_plan', 'ctf_callback_create', 'ctf_experience_search'];
+  const attempts = [...forbidden.map(name => ({ name, arguments: {} })), { name: 'ctf_http_request', arguments: { url: `${target.url}/x`, method: 'POST' } }, { name: 'ctf_http_request', arguments: { url: `${target.url}/x`, body: 'b' } }];
+  const { received, view } = await offlineRun(temp, request => {
+    if (!isBranch(request)) return calledTools(request).length ? { text: '停止' } : branchRun('ro');
+    return calledTools(request).length ? branchReport() : { toolCalls: attempts };
+  }, { budget: { solverMaxBranches: 2, solverBranchAutoStart: false, allowHttpBatch: true, allowHttpBodyPacing: true, maxContinuations: 0 }, profile: { challenges: target.challenges, deployment: { mode: 'local-docker' } } });
+  const branch = received.find(r => isBranch(r.body))!.body.tools! as { function: { name: string; parameters: { properties: Record<string, any> } } }[];
+  expect(branch.map(t => t.function.name).sort()).toEqual(['ctf_artifact_publish', 'ctf_artifact_read', 'ctf_branch_report', 'ctf_http_batch', 'ctf_http_request', 'ctf_job_cancel', 'ctf_job_read', 'ctf_job_run',
+    'ctf_workspace_diff', 'ctf_workspace_list', 'ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_view', 'ctf_workspace_write', 'skill']);
+  const schema = (name: string) => branch.find(t => t.function.name === name)!.function.parameters.properties;
+  for (const item of [schema('ctf_http_request'), schema('ctf_http_batch').requests.items.properties]) {
+    expect(item.method.enum).toEqual(['GET', 'HEAD', 'OPTIONS']);
+    for (const field of ['body', 'body_base64', 'body_path', 'body_pacing']) expect(item).not.toHaveProperty(field);
+  }
+  expect(schema('ctf_job_run')).not.toHaveProperty('wait_ms');
+  const session = 'offline-sum-branch-1-1';
+  const ends = view.events.filter(e => e.type === 'tool.end' && e.session === session && e.tool !== 'ctf_branch_report');
+  expect(ends.map(e => e.tool)).toEqual(attempts.map(a => a.name));
+  expect(ends.filter(e => e.executed !== false || e.isError !== true)).toEqual([]);
+  expect(target.seen).toEqual([]);
+});
+
+it('shared 模式放行 POST；各分支與 lead 仍是獨立 cookie 與私有 work/', async () => {
+  const target = await cookieTarget();
+  const request = (path: string, extra: Record<string, unknown> = {}) => ({ name: 'ctf_http_request', arguments: { url: `${target.url}${path}`, ...extra } });
+  const { view } = await offlineRun(temp, (received): ScriptedReply => {
+    const step = calledTools(received).length;
+    if (!isBranch(received)) {
+      // 分支在背景跑：名額只有 1，等 a 回報後才派得出 b；兩者都回報後 lead 才自己發請求。
+      const reported = (session: string) => JSON.stringify(received.messages).includes(session);
+      if (!step) return branchRun('a');
+      if (!reported('offline-sum-branch-1-1')) return { text: '等分支回報' };
+      if (step === 1) return branchRun('b');
+      if (!reported('offline-sum-branch-2-1')) return { text: '等分支回報' };
+      return step === 2 ? { toolCalls: [request('/lead')] } : { text: '停止' };
+    }
+    const task = JSON.stringify(received.messages.find(m => m.role === 'user')?.content);
+    if (task.includes('分支 a）')) {
+      if (!step) return { toolCalls: [{ name: 'ctf_workspace_write', arguments: { path: 'work/secret.txt', content: 'a-only' } }, request('/login', { method: 'POST', body: 'u=1' })] };
+      return step === 2 ? { toolCalls: [request('/a-again')] } : branchReport();
+    }
+    if (!step) return { toolCalls: [{ name: 'ctf_workspace_read', arguments: { path: 'work/secret.txt' } }, { name: 'ctf_workspace_read', arguments: { path: 'work/../offline-sum-branch-1-1/secret.txt' } }, request('/b', { method: 'PUT', body: 'x' })] };
+    return branchReport();
+  }, { budget: { solverMaxBranches: 1, solverBranchAutoStart: false, solverBranchHttpMode: 'shared', maxSteps: 60, maxContinuations: 0 }, profile: { challenges: target.challenges } });
+  expect(target.seen).toEqual([
+    { method: 'POST', path: '/login', cookie: '' }, { method: 'GET', path: '/a-again', cookie: 'sid=branch-a' },
+    { method: 'PUT', path: '/b', cookie: '' }, { method: 'GET', path: '/lead', cookie: '' }
+  ]);
+  const reads = view.events.filter(e => e.type === 'tool.end' && e.session === 'offline-sum-branch-2-1' && e.tool === 'ctf_workspace_read');
+  expect(reads.map(e => e.isError)).toEqual([true, true]);
+  expect(JSON.stringify(reads)).not.toContain('a-only');
 });
 
 it('不合法的呼叫不執行：越界路徑、錯誤型別、未知欄位與不存在的工具', async () => {

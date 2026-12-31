@@ -178,6 +178,8 @@ export interface HttpToolOptions {
   readBody?: (path: string, maxBytes: number) => Promise<Buffer>;
   /** Injection point for the DNS check; defaults to the system resolver. */
   resolve?: (hostname: string) => Promise<string[]>;
+  /** Methods this binding may send; omitted allows every `HTTP_METHODS` entry. Host-set only, never from model args. */
+  allowedMethods?: readonly string[];
 }
 
 /** Issued only after host registration/identity/quota checks; never constructed from model args.
@@ -264,7 +266,7 @@ export function createHttpTools(options: HttpToolOptions) {
     const timer = setTimeout(() => stop('timeout'), Math.max(0, deadline - Date.now()));
     try {
       check();
-      const method = parseMethod(args.method);
+      const method = parseMethod(args.method, options.allowedMethods ?? HTTP_METHODS);
       const url = parseUrl(args.url, authorizedByOrigin);
       const headers = parseHeaders(args.headers);
       const hostHeader = findHeader(headers, 'host');
@@ -435,10 +437,9 @@ function parseTarget(value: string): URL {
   return url;
 }
 
-function parseMethod(value: unknown): string {
-  if (value === undefined) return 'GET';
-  const method = typeof value === 'string' ? value.toUpperCase() : '';
-  if (!HTTP_METHODS.includes(method)) throw new HttpRefused('method');
+function parseMethod(value: unknown, allowed: readonly string[]): string {
+  const method = value === undefined ? 'GET' : typeof value === 'string' ? value.toUpperCase() : '';
+  if (!HTTP_METHODS.includes(method) || !allowed.includes(method)) throw new HttpRefused('method');
   return method;
 }
 

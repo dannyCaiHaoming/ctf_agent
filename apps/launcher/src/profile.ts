@@ -1,5 +1,5 @@
 /**
- * 發行設定（release profile）：一次 run 的輸入清單、模型設定路徑、硬上限與部署範圍。
+ * 發行設定（release profile）：一次 run 的輸入清單、模型設定路徑、上限（可觀測 token 是軟上限）與部署範圍。
  * 未知欄位一律拒絕，寫錯的上限不會被靜默忽略。這裡也放 callback 位址的分類，因為部署檢查依賴它。
  */
 import { readFile } from 'node:fs/promises';
@@ -65,7 +65,7 @@ export function effectiveDeployment(value: Partial<DeploymentSettings> | undefin
 }
 
 export interface Budget {
-  /** 四個必填硬上限，由整個 run 的所有會話共用。 */
+  /** 四個必填上限，由整個 run 的所有會話共用。`maxObservableTokens` 是軟上限（input 結算時才計入，見 `budget.ts`），其餘三個是硬上限。 */
   wallClockMs: number; maxSteps: number; maxToolJobs: number; maxObservableTokens: number;
   /** 每個目標來源的每秒 hop 數與突發量，以及整個 run 的 hop 總數。 */
   httpRatePerSecond: number; httpBurst: number; maxHttpHops: number;
@@ -73,14 +73,24 @@ export interface Budget {
   modelRequestTimeoutMs?: number; modelHeaderTimeoutMs?: number; modelStreamIdleTimeoutMs?: number;
   /** 供應商暫時性錯誤最多重試幾次。 */
   maxProviderRetries: number;
-  /** 模型自行停下但題目未結束時，最多再請它繼續幾次。 */
+  /** 模型自行停下但題目未結束時，最多再請它繼續幾次；送出分支回報後重新計數。 */
   maxContinuations: number;
   callbackMaxActivePerSession: number;
   /** 以下能力預設關閉，必須明確開啟。 */
   allowHttpBatch: boolean; allowHttpBodyPacing: boolean; allowCallbackRespond: boolean; allowCallbackHttpStatic: boolean; allowAsyncJobs: boolean;
   /** true 時沒有獨立驗證結果就不能提交。 */
   requireVerification: boolean;
+  /** 單題每時間點最多在途的分支會話數（自動與手動共用）；0 關閉（lead 不會拿到派分支工具，也不載入 branch 提示）。 */
+  solverMaxBranches: number;
+  /** 分支的目標 HTTP：`readonly` 只放行 GET／HEAD／OPTIONS 且無 body；`shared` 需明確開啟。 */
+  solverBranchHttpMode: BranchHttpMode;
+  /** 由宿主在背景先派一批通用調查分支、與 lead 同時執行；省略為 true，`solverMaxBranches` 為 0 時沒有效果。 */
+  solverBranchAutoStart: boolean;
+  /** 整個 run 同時在途的模型請求上限；省略且未啟用分支時不排隊。 */
+  maxConcurrentModelRequests?: number;
 }
+
+export type BranchHttpMode = 'readonly' | 'shared';
 
 export interface ReleaseProfile {
   profileId: string;
@@ -103,10 +113,11 @@ const OPTIONAL: Record<string, Range> = {
   httpBurst: { min: 1, max: Number.MAX_SAFE_INTEGER, default: 50 }, maxHttpHops: { min: 1, max: Number.MAX_SAFE_INTEGER, default: 5000 },
   modelRequestTimeoutMs: { min: 1, max: TIMER_MAX }, modelHeaderTimeoutMs: { min: 1, max: TIMER_MAX }, modelStreamIdleTimeoutMs: { min: 1, max: TIMER_MAX },
   maxProviderRetries: { min: 0, max: 10, default: 3 }, maxContinuations: { min: 0, max: 20, default: 2 },
-  callbackMaxActivePerSession: { min: 1, max: 6, default: 4 }
+  callbackMaxActivePerSession: { min: 1, max: 6, default: 4 },
+  solverMaxBranches: { min: 0, max: 5, default: 0 }, maxConcurrentModelRequests: { min: 1, max: 16 }
 };
 const FLAGS = ['allowHttpBatch', 'allowHttpBodyPacing', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'allowAsyncJobs', 'requireVerification'];
-export const BUDGET_FIELDS: readonly string[] = [...Object.keys(REQUIRED), ...Object.keys(OPTIONAL), ...FLAGS];
+export const BUDGET_FIELDS: readonly string[] = [...Object.keys(REQUIRED), ...Object.keys(OPTIONAL), ...FLAGS, 'solverBranchHttpMode', 'solverBranchAutoStart'];
 export const PROFILE_FIELDS: readonly string[] = ['profileId', 'pi', 'challenges', 'budget', 'experience', 'deployment'];
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -121,8 +132,12 @@ function parseBudget(raw: unknown): Budget {
   const input = onlyKeys(raw, 'budget', BUDGET_FIELDS);
   const out: Record<string, unknown> = {};
   for (const [key, range] of Object.entries({ ...REQUIRED, ...OPTIONAL })) {
-    const value = input[key] ?? range.default;
-    if (value === undefined && !(key in REQUIRED)) continue;
+    const value = input[key];
+    // 只有省略才套預設；顯式 null 和 schema 一樣拒絕，不靜默落回預設。
+    if (value === undefined && !(key in REQUIRED)) {
+      if (range.default !== undefined) out[key] = range.default;
+      continue;
+    }
     if (typeof value !== 'number' || !Number.isFinite(value) || value < range.min || value > range.max || (range.integer !== false && !Number.isSafeInteger(value))) {
       throw new Error(`invalid budget.${key}`);
     }
@@ -132,6 +147,15 @@ function parseBudget(raw: unknown): Budget {
     if (input[key] !== undefined && typeof input[key] !== 'boolean') throw new Error(`invalid budget.${key}`);
     out[key] = input[key] === true;
   }
+  const { solverBranchHttpMode: mode = 'readonly' } = input;
+  if (mode !== 'readonly' && mode !== 'shared') throw new Error('invalid budget.solverBranchHttpMode');
+  // 沒有分支卻寫 shared 容易讓人誤以為已經生效，直接拒絕。
+  if (mode === 'shared' && out.solverMaxBranches === 0) throw new Error('invalid budget.solverBranchHttpMode: requires solverMaxBranches > 0');
+  out.solverBranchHttpMode = mode;
+  // 省略視為開啟，所以不能放進省略即 false 的 FLAGS；null 等非 boolean 照樣拒絕。
+  const { solverBranchAutoStart: autoStart = true } = input;
+  if (typeof autoStart !== 'boolean') throw new Error('invalid budget.solverBranchAutoStart');
+  out.solverBranchAutoStart = autoStart;
   return out as unknown as Budget;
 }
 

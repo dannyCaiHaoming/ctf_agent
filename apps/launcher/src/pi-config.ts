@@ -45,8 +45,8 @@ export interface PiProvider {
 export interface LoadedPiConfig {
   readonly model: string;
   readonly providers: Readonly<Record<string, PiProvider>>;
-  /** 角色專用模型；沒列的角色用 `model`。 */
-  readonly agents: Readonly<Partial<Record<'solver' | 'verifier', string>>>;
+  /** 角色專用模型；沒列的角色用 `model`，branch 沒列時先沿用 solver 的。 */
+  readonly agents: Readonly<Partial<Record<'solver' | 'branch' | 'verifier', string>>>;
   /** 所有被引用的值，供輸出遮蔽。 */
   readonly secrets: readonly string[];
 }
@@ -492,7 +492,7 @@ function agentModels(value: unknown, providers: readonly ParsedProvider[]): Reco
   if (value === undefined) return {};
   if (!isPlainObject(value)) throw blocked('agents must be an object');
   return Object.fromEntries(Object.entries(value).map(([name, settings]) => {
-    if (name !== 'solver' && name !== 'verifier') throw blocked(`agents.${name} is not a product role (solver, verifier)`);
+    if (name !== 'solver' && name !== 'branch' && name !== 'verifier') throw blocked(`agents.${name} is not a product role (solver, branch, verifier)`);
     return [name, usableModel(strictObject(settings, `agents.${name}`, ['model']).model, `agents.${name}.model`, providers)];
   }));
 }

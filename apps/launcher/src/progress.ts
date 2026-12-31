@@ -1,6 +1,10 @@
 /**
  * run 執行期間的精簡進展：每隔一段時間向 stderr 寫一行給人看；stdout 保留給最終結果 JSON。
  * 一行只含 id、封閉列舉的狀態與計數。回報是 best-effort：取值或寫出失敗只停掉回報，不影響 run。
+ *
+ * 這些 stderr 行也是開發用 Pi/T3 進度通知（scripts/pi-task-progress.ts）在長 run 中的即時來源；
+ * 保持每次獨立成行、不要在 launcher 端加成塊緩衝。求解器啟動指令若被 `| tail` 接走會失去即時性，
+ * extension 會移除該尾管線；修改此格式或節奏時同步核對該檔。
  */
 import type { Writable } from 'node:stream';
 import type { Outcome } from './solve.js';

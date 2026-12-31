@@ -5,9 +5,10 @@ import { describe, expect, it } from 'vitest';
 import {
   buildCtfCompactionPrompt, classifyCompactionAction, COMPACTION_CONTINUATION_RULE, computeCompactionSettings, EMPTY_SNAPSHOT, formatCompactionHostSnapshot,
   formatEvidenceLine, formatNotesForCompaction, formatReinjectHostState, headBytes, reinjectBudget, serializeForCtfSummary, sortNotesByPriority, validateCompactionResponse, estimateTextTokens, REINJECT_HOST_STATE_MAX_BYTES,
-  type CompactionHostSnapshot, type CompactionPromptInput
+  formatBranchIndex, REINJECT_BRANCH_INDEX_MAX_BYTES, type BranchIndexEntry, type CompactionHostSnapshot, type CompactionPromptInput
 } from '../../apps/launcher/src/compaction.js';
 import { Experience, Notes } from '../../apps/launcher/src/memory.js';
+import { fitReinjection } from '../../apps/launcher/src/solve.js';
 import { createRedactor } from '../../apps/launcher/src/trace.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
 
@@ -369,6 +370,118 @@ describe('reinjectBudget 與 formatReinjectHostState', () => {
       .toBe(`宿主狀態：\n已寫入的檔案：\n- ${[11, 10, 9, 8, 7, 6, 5, 4, 3, 2].map(i => `work/f${i}.txt`).join('、')}`);
     // 最新一筆本身就超過上限：略過整段，不留半截路徑，也不往舊的找。
     expect(only(['work/a.txt', `work/${'x'.repeat(600)}.txt`])).toBe('');
+  });
+});
+
+describe('分支回報索引', () => {
+  const entry = (i: number, over: Partial<BranchIndexEntry> = {}): BranchIndexEntry => ({
+    session: `ch-1-branch-1-${i}`, name: `angle-${i}`, status: 'inconclusive', summary: `summary ${i}`, refs: ['art-a', 'art-b', 'art-c', 'art-d'], ...over
+  });
+  const many = Array.from({ length: 40 }, (_, i) => entry(i + 1, { name: '分支'.repeat(12), summary: '摘'.repeat(200), refs: [`artifact-${'a'.repeat(40)}-${i}`] }));
+
+  it('沒有分支回傳 undefined；最新在前，列出會話、名稱、狀態、ref 與摘要，略去的 ref 寫明總數', () => {
+    expect(formatBranchIndex([])).toBeUndefined();
+    const text = formatBranchIndex([entry(1), entry(2)])!;
+    expect(text).toContain('不是授權來源');
+    expect(text.indexOf('ch-1-branch-1-2')).toBeLessThan(text.indexOf('ch-1-branch-1-1'));
+    expect(text).toContain('- ch-1-branch-1-1「angle-1」inconclusive｜ref: art-b、art-c、art-d（共 4 個）｜summary 1');
+  });
+
+  it('上限 2 KiB：先縮 ref 與摘要，再由舊到新略去整行並寫明略去數；ref 不截半', () => {
+    const text = formatBranchIndex(many)!;
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(REINJECT_BRANCH_INDEX_MAX_BYTES);
+    expect(text).toContain('ch-1-branch-1-40「');
+    expect(text).not.toContain('ch-1-branch-1-1「');
+    expect(text).toMatch(/另有 \d+ 個較早的分支回報未列出/);
+    for (const ref of text.match(/artifact-[a-z0-9-]*/g)!) expect(ref).toMatch(/^artifact-a{40}-\d+$/);
+    expect(formatBranchIndex(many, 10)).toBeUndefined();
+  });
+
+  it('摘要快照列出分支回報段落', () => {
+    expect(formatCompactionHostSnapshot(snapshot({ branches: [entry(1, { refs: ['art-a'], summary: '兩行\n摘要' })] })))
+      .toBe('Branch reports (unverified data):\n- ch-1-branch-1-1「angle-1」[inconclusive]（證據：art-a） 兩行 摘要');
+  });
+
+  it('重注各段都滿時，分支索引仍獨立保留在上限內', () => {
+    const facts = {
+      heading: '# 任務：ch-1', targets: '授權目標：http://127.0.0.1:8080/', materials: '材料（materials/）：statement.md（10 bytes）',
+      callback: 'callback：disabled', submission: '提交：沒有裁判，提交只會記錄為 candidate_only',
+      short: { heading: '# 任務：ch-1', targets: '授權目標：內容過長', materials: '材料（materials/）：共 1 個檔案' }
+    };
+    const section = (fill: string) => (max = 4_096) => ({ text: fill.repeat(Math.min(max, 4_096)), includedIds: ['x'] });
+    for (const maxBytes of [2_048, 10_240]) {
+      const { content } = fitReinjection({
+        facts, statement: '題'.repeat(3_000), notes: section('n'), exploration: section('e'), hostState: `宿主狀態：\n已發布產物：\n- ${'p'.repeat(1_900)}`,
+        branches: max => formatBranchIndex(many, max), budget: 'b'.repeat(400), skills: 's'.repeat(400)
+      }, maxBytes);
+      expect(Buffer.byteLength(content)).toBeLessThanOrEqual(maxBytes);
+      expect(content).toContain('授權目標：http://127.0.0.1:8080/');
+      expect(content).toContain('分支回報索引');
+      expect(content).toContain('ch-1-branch-1-40「');
+    }
+  });
+});
+
+describe('分支回報索引的明示引用', () => {
+  const entry = (over: Partial<BranchIndexEntry> = {}): BranchIndexEntry => ({ session: 'ch-1-branch-1-1', name: 'angle', status: 'confirmed', refs: [], ...over });
+  const line = (text: string) => text.split('\n').find(l => l.startsWith('- ch-1-branch-1-1'))!;
+  const listed = (text: string) => text.match(/(?:cited|own)-[\w]+/g) ?? [];
+
+  it('索引同時保留明示引用與非重複的自身發布', () => {
+    expect(line(formatBranchIndex([entry({ reportedRefs: ['cited-A'], refs: ['own-B', 'own-C', 'own-D'] })])!)).toBe('- ch-1-branch-1-1「angle」confirmed｜ref: cited-A、own-C、own-D（共 4 個）');
+    // 兩集合的交集只列一次。
+    expect(line(formatBranchIndex([entry({ reportedRefs: ['cited-A'], refs: ['cited-A', 'own-B'] })])!)).toBe('- ch-1-branch-1-1「angle」confirmed｜ref: cited-A、own-B');
+    expect(line(formatBranchIndex([entry()])!)).toBe('- ch-1-branch-1-1「angle」confirmed');
+    // 沒有明示引用時沿用最近發布的順序。
+    expect(line(formatBranchIndex([entry({ refs: ['own-A', 'own-B', 'own-C', 'own-D'] })])!)).toBe('- ch-1-branch-1-1「angle」confirmed｜ref: own-B、own-C、own-D（共 4 個）');
+  });
+
+  it('索引縮到一筆 ref 時優先保留明示引用', () => {
+    for (const [cited, expected] of [[['cited-A'], ['cited-A']], [['cited-A', 'cited-B'], ['cited-A', 'cited-A,cited-B']]] as const) {
+      const shown = new Set<string>();
+      for (let maxBytes = 0; maxBytes <= 400; maxBytes++) {
+        const text = formatBranchIndex([entry({ reportedRefs: [...cited], refs: ['own-C', 'own-D'] })], maxBytes);
+        if (!text) continue;
+        expect(Buffer.byteLength(text), `${maxBytes}`).toBeLessThanOrEqual(maxBytes);
+        const refs = listed(line(text));
+        // 明示引用永遠排最前，代號只整個出現。
+        expect(refs[0], `${maxBytes} ${line(text)}`).toBe('cited-A');
+        for (const ref of refs) expect([...cited, 'own-C', 'own-D']).toContain(ref);
+        shown.add(refs.join());
+      }
+      // 兩筆明示引用時，兩個名額都給明示引用。
+      for (const refs of expected) expect([...shown], `${cited.length}`).toContain(refs);
+    }
+  });
+
+  it('索引省略數以完整去重總量計算', () => {
+    const four = entry({ reportedRefs: ['cited-1', 'cited-2', 'cited-3', 'cited-4'], refs: ['own-5', 'own-6', 'own-7', 'own-8'], refTotal: 20 });
+    expect(line(formatBranchIndex([four])!)).toBe('- ch-1-branch-1-1「angle」confirmed｜ref: cited-1、cited-2、cited-3（共 20 個）');
+    expect(formatCompactionHostSnapshot(snapshot({ branches: [four] }))).toBe('Branch reports (unverified data):\n- ch-1-branch-1-1「angle」[confirmed]（證據：cited-1、cited-2、cited-3、cited-4，共 20 個） ');
+    // 沒有另記總數時以兩集合聯集計。
+    expect(line(formatBranchIndex([entry({ reportedRefs: ['cited-A', 'own-B'], refs: ['own-B', 'own-C', 'own-D'] })])!)).toBe('- ch-1-branch-1-1「angle」confirmed｜ref: cited-A、own-B、own-D（共 4 個）');
+  });
+
+  it('摘要快照和重注索引採用一致的明示引用優先順序', () => {
+    const one = entry({ reportedRefs: ['cited-A'], refs: ['own-B', 'own-C', 'own-D', 'own-E'], refTotal: 9, summary: 's' });
+    expect(formatCompactionHostSnapshot(snapshot({ branches: [one] })).split('\n')[1])
+      .toBe('- ch-1-branch-1-1「angle」[confirmed]（證據：cited-A、own-C、own-D、own-E，共 9 個） s');
+    expect(line(formatBranchIndex([one])!)).toBe('- ch-1-branch-1-1「angle」confirmed｜ref: cited-A、own-D、own-E（共 9 個）｜s');
+    // 單行 byte 限制再略去代號時只寫完整總數，不另寫「另略」，也不截半。
+    const long = entry({ reportedRefs: [`cited-${'a'.repeat(400)}`], refs: [`own-${'b'.repeat(400)}`, `own-${'c'.repeat(400)}`], refTotal: 12, summary: 's' });
+    const clipped = formatCompactionHostSnapshot(snapshot({ branches: [long] }), 1_000);
+    expect(Buffer.byteLength(clipped)).toBeLessThanOrEqual(1_000);
+    expect(clipped).toContain('（證據：共 12 個）');
+    expect(clipped).not.toContain('另略');
+    expect(listed(clipped)).toEqual([]);
+    // 重注整段上限 2 KiB：40 個分支各帶長代號時仍只列完整代號，明示引用在前。
+    const many = Array.from({ length: 40 }, (_, i) => entry({ session: `ch-1-branch-1-${i}`, reportedRefs: [`cited-${'a'.repeat(40)}${i}`], refs: [`own-${'b'.repeat(40)}${i}`], refTotal: 5 }));
+    const index = formatBranchIndex(many)!;
+    expect(Buffer.byteLength(index)).toBeLessThanOrEqual(REINJECT_BRANCH_INDEX_MAX_BYTES);
+    for (const row of index.split('\n').filter(l => l.startsWith('- '))) {
+      expect(listed(row)[0]).toMatch(/^cited-a{40}\d+$/);
+      for (const ref of listed(row)) expect(ref).toMatch(/^(cited-a{40}|own-b{40})\d+$/);
+    }
   });
 });
 

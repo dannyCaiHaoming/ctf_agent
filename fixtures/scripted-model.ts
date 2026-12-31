@@ -10,7 +10,7 @@ export interface ScriptedReply {
   finishReason?: string; usage?: { prompt_tokens: number; completion_tokens: number } | null;
   /** 非 200 時直接回錯誤。 */
   status?: number;
-  /** 送出內容前等待，或永遠不結束串流。 */
+  /** 送出內容（或錯誤狀態）前等待，或永遠不結束串流。 */
   delayMs?: number; hang?: boolean;
 }
 export interface ChatMessage { role: string; content?: unknown; tool_calls?: { id: string; function: { name: string; arguments: string } }[]; tool_call_id?: string }
@@ -35,6 +35,7 @@ export async function startScriptedModel(reply: (request: ChatRequest, index: nu
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as ChatRequest, index = requests.push({ body, headers: req.headers });
     const answer = reply(body, index);
     if (answer.status && answer.status !== 200) {
+      if (answer.delayMs) await new Promise(resolve => setTimeout(resolve, answer.delayMs));
       res.writeHead(answer.status, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: `scripted status ${answer.status}` } }));
       return;
     }

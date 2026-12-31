@@ -1,9 +1,11 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { solvingModel } from '../../fixtures/offline-task.js';
-import { calledTools, lastResult, systemText, type ChatRequest, type ScriptedReply } from '../../fixtures/scripted-model.js';
+import { launch } from '../../apps/launcher/src/launch.js';
+import { offlineTask, solvingModel } from '../../fixtures/offline-task.js';
+import { calledTools, lastResult, startScriptedModel, systemText, type ChatRequest, type ScriptedReply } from '../../fixtures/scripted-model.js';
 import type { CompletionJudge } from '../../apps/launcher/src/completion-tools.js';
+import { RunView } from '../../scripts/trace.js';
 import { call, offlineRun } from '../helpers/run.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
 
@@ -149,15 +151,16 @@ it('ctf_job_run probes：一次 job 執行多個 probe、回摘要，重複時�
   const first = ends[0]!.raw as { job: string; state: string; probes: Array<Record<string, unknown>> };
   expect(first.state).toBe('exited');
   expect(first.probes.map(p => [p.name, p.exitCode, p.timedOut, p.stdoutBytes])).toEqual([['a', 0, false, 1], ['b', 0, false, 1]]);
-  expect(view.events.find(e => e.type === 'job.probes')).toMatchObject({ toolCallId: 'call_1_1', probes: 2, parallel: false });
+  expect(view.events.find(e => e.type === 'job.probes')).toMatchObject({ toolCallId: 'call_1_1', probes: 2, concurrencyCap: 2 });
+  expect(view.events.find(e => e.type === 'job.probes.settled')).toMatchObject({ toolCallId: 'call_1_1', probes: 2, started: 2, failedToStart: 0, concurrencyCap: 2, maxConcurrent: 2, state: 'exited' });
   const duplicates = view.events.filter(e => e.type === 'exploration.duplicate');
   expect(duplicates.map(e => e.label)).toEqual(expect.arrayContaining(['job sh (a)', 'job sh (b)']));
 });
 
-it('ctf_job_run parallel probes：單一呼叫內並行，輸出與摘要仍依 probe 順序', async () => {
+it('ctf_job_run probes 一律並行：單一呼叫內並行，輸出與摘要仍依 probe 順序', async () => {
   let step = 0;
   const { result, view } = await offlineRun(temp, () => {
-    if (step++ === 0) return call('ctf_job_run', { parallel: true, probes: [
+    if (step++ === 0) return call('ctf_job_run', { probes: [
       { name: 'slow', argv: ['sleep', '0.4'] },
       { name: 'fast', argv: ['sh', '-c', 'printf fast'] }
     ] });
@@ -167,7 +170,20 @@ it('ctf_job_run parallel probes：單一呼叫內並行，輸出與摘要仍依 
   const end = view.events.find(e => e.type === 'tool.end' && e.tool === 'ctf_job_run')!;
   const raw = end.raw as { probes: Array<Record<string, unknown>> };
   expect(raw.probes.map(p => [p.name, p.exitCode])).toEqual([['slow', 0], ['fast', 0]]);
-  expect(view.events.find(e => e.type === 'job.probes')).toMatchObject({ probes: 2, parallel: true });
+  expect(view.events.find(e => e.type === 'job.probes')).toMatchObject({ probes: 2, concurrencyCap: 2 });
+  expect(view.events.find(e => e.type === 'job.probes.settled')).toMatchObject({ probes: 2, maxConcurrent: 2 });
+});
+
+it('已移除的 parallel 鍵：schema 直接拒絕、不執行、不扣 job 額度', async () => {
+  const probes = [{ name: 'p', argv: ['true'] }];
+  const turns: ScriptedReply[] = [call('ctf_job_run', { parallel: true, probes }), call('ctf_job_run', { parallel: false, probes })];
+  const { view, state, result } = await offlineRun(temp, (_request, i) => turns[i - 1] ?? { text: '停止' }, { budget: { maxContinuations: 0 } });
+  expect(result.status).toBe('completed');
+  for (const id of ['call_1_1', 'call_2_1']) {
+    expect(view.tool(id)).toMatchObject({ isError: true, executed: false, delivered: { content: expect.stringContaining('denied: argument') } });
+  }
+  expect(state.usage.jobs).toBe(0);
+  expect(view.events.filter(e => e.type === 'job.probes' || e.type === 'job.probes.settled')).toEqual([]);
 });
 
 it('提交前格式預檢：錯格式不送裁判、不寫 completion-results，修正後才 accepted', async () => {
@@ -234,4 +250,39 @@ it('同回合多個獨立 ctf_job_run 由 Pi 平行執行（時間窗重疊，�
   expect(ends).toHaveLength(2);
   expect(new Date(starts[1]!.at).getTime()).toBeLessThan(new Date(ends[0]!.at).getTime());
   expect(new Date(starts[0]!.at).getTime()).toBeLessThan(new Date(ends[1]!.at).getTime());
+});
+
+it('每題三份上限：規則 3 命中但被優先序擠出，只記 retrieval.defer', async () => {
+  // 同一份材料同時命中四條規則：前三條依優先序佔滿每題三份，jvm-file-write-exec（78）被擠出。
+  const material = [
+    'ObjectInputStream in; resolveClass filter with disallowed list;',
+    'Files.write(Paths.get("WEB-INF/classes/" + name), data);',
+    'ClassLoader loader; loader.loadClass(name);',
+    'static { init(); }'
+  ].join('\n');
+  let step = 0;
+  const reply = (): ScriptedReply => {
+    if (step === 0) { step++; return call('ctf_workspace_read', { path: 'materials/numbers.txt' }); }
+    if (step === 1) { step++; return call('ctf_workspace_list', { path: 'materials' }); }
+    if (step === 2) { step++; return call('ctf_note_write', { kind: 'fact', text: '讀過材料' }); }
+    return { text: '停止' };
+  };
+  const model = await startScriptedModel(reply);
+  temp.register(() => model.close());
+  const directory = temp.tempDir('limits-route-');
+  const task = await offlineTask(directory, model.url, { budget: { maxContinuations: 0 } });
+  await writeFile(join(directory, 'numbers.txt'), material);
+  const result = await launch({ ...task, allowHostJobs: true, runId: 'run' });
+  const view = RunView.open(result.runDir!);
+  expect(result.status).toBe('completed');
+  const injects = view.events.filter(e => e.type === 'retrieval.inject' && e.trigger === 'tool_fingerprint');
+  expect(injects.map(e => [e.ruleId, e.item])).toEqual([
+    ['java-filtered-deser-chains', 'web-exploitation/references/deserialization-and-chains.md'],
+    ['java-filtered-deser-cve-java', 'web-cve-playbook/references/cve-java-jvm.md'],
+    ['classpath-write-exec', 'web-exploitation/references/file-upload-and-path.md']
+  ]);
+  const deferred = view.events.filter(e => e.type === 'retrieval.defer' && e.ruleId === 'jvm-file-write-exec');
+  expect(deferred).toHaveLength(1);
+  expect(deferred[0]).toMatchObject({ trigger: 'tool_fingerprint', source: 'skill', item: 'web-exploitation/references/file-write-to-exec.md', reason: 'challenge_limit' });
+  expect(JSON.stringify(model.requests.map(request => request.body.messages))).not.toContain('### web-exploitation/references/file-write-to-exec.md');
 });

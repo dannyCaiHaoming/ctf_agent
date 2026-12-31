@@ -13,6 +13,8 @@ export const JOB_OUTPUT_LIMIT = 1048576;
 export const JOB_KILL_GRACE_MS = 2000;
 export const SESSION_JOB_LIMIT = 2;
 export const CHALLENGE_JOB_LIMIT = 8;
+/** 分支會話合計最多占用的每題在途 job；其餘兩個由 lead 與 verifier 共用。分支占滿時，lead 占 1 個 verifier 只剩 1 個，占 2 個 verifier 會被拒。 */
+export const BRANCH_JOB_LIMIT = CHALLENGE_JOB_LIMIT - 2;
 
 const ARGV_MAX_ITEMS = 32;
 const ARG_MAX_BYTES = 4096;
@@ -49,7 +51,17 @@ export interface JobProbeResult {
 }
 /** 單一 job 內 probes 的並行上限；避免放大容器 CPU／pids 壓力。 */
 export const PROBE_PARALLEL_LIMIT = 4;
+/** docker 容器名的截斷長度。 */
+const CONTAINER_NAME_MAX = 120;
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+
+/** 半開區間 [start, end) 的同時在途峰值；同一時間點先算結束，量測並發度時不虛增。 */
+export function peakOverlap(intervals: ReadonlyArray<{ start: number; end: number }>): number {
+  const edges = intervals.flatMap(({ start, end }) => [[start, 1], [end, -1]] as const).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let active = 0, peak = 0;
+  for (const [, delta] of edges) peak = Math.max(peak, active += delta);
+  return peak;
+}
 
 /** The caller's binding. A handle is valid only for the same session and challenge. */
 export interface JobBinding {
@@ -60,12 +72,26 @@ export interface JobBinding {
   publishedDir: string;
   /** Host-owned callback body directory; mounted read-only in containers and exposed as $CTF_CALLBACKS when present. */
   callbacksDir?: string;
+  /** 分支的在途 job 另受 `BRANCH_JOB_LIMIT`；省略視為 lead。 */
+  role?: 'solver' | 'branch' | 'verifier';
 }
 
 type JobOwner = Pick<JobBinding, 'sessionId' | 'challengeId'>;
 
+/** probes job 的實測事實；`maxConcurrent` 來自子行程 spawn→exit 區間，不是 worker 數。 */
+export interface ProbeRunStats {
+  job: string; probes: number;
+  /** 實際取得 pid 且不是啟動失敗（容器內缺指令也算啟動失敗）的 probe 數。 */
+  started: number; failedToStart: number;
+  concurrencyCap: number; maxConcurrent: number; state: JobState;
+}
+
 /** 工具呼叫帶進來的執行脈絡。`beforeStart` 在全部前檢與容量檢查通過後、建立任何檔案或行程之前同步呼叫；拋錯就不啟動。 */
-export interface JobOperation { signal: AbortSignal; deadline: number; onRegistered: (id: string) => void; beforeStart?: () => void }
+export interface JobOperation {
+  signal: AbortSignal; deadline: number; onRegistered: (id: string) => void; beforeStart?: () => void;
+  /** probes job 即將落定時呼叫一次（同步、非同步、逾時與取消都涵蓋）。 */
+  onProbesSettled?: (stats: ProbeRunStats) => void;
+}
 
 /** Thrown for any refusal; the tool layer turns `code` into a fixed denial message. */
 export class JobRefused extends Error { constructor(readonly code: string) { super(code); } }
@@ -96,6 +122,8 @@ export interface JobContainers {
   docker?: string;
   /** Whitelisted extra container-only environment variables (e.g. CTF_DEPS). */
   extraEnv?: Readonly<Record<string, string>>;
+  /** 移除單一會話的容器；無法確認移除時必須拋錯。 */
+  remove?(sessionId: string): Promise<void>;
 }
 
 /** The tool image's fixed PATH (docker/tool-image/Dockerfile). */
@@ -168,21 +196,46 @@ export class ToolContainers implements JobContainers {
     const owned = entries.flatMap(([session], i) => settled[i]!.status === 'fulfilled' ? [[session, (settled[i] as PromiseFulfilledResult<string>).value] as const] : []);
     for (const [session] of entries) this.started.delete(session);
     if (!owned.length) return;
+    const failed = await this.destroy(owned);
+    for (const { session, name } of failed) this.started.set(session, Promise.resolve(name));
+    if (failed.length) throw notRemoved(failed);
+  }
+
+  /** 移除一個會話的容器（分支結束即回收）。確認移除才解除記錄，否則留給 removeAll 重試並回報。 */
+  async remove(sessionId: string): Promise<void> {
+    const started = this.started.get(sessionId);
+    if (!started) return;
+    let name: string;
+    // 啟動失敗的記錄由 container() 自行清掉。
+    try { name = await started; } catch { return; }
+    const failed = await this.destroy([[sessionId, name]]);
+    if (failed.length) throw notRemoved(failed);
+    if (this.started.get(sessionId) === started) this.started.delete(sessionId);
+  }
+
+  /** `docker rm -f` 後逐一確認；回傳仍存在（present）或查不到狀態的項目。 */
+  private async destroy(owned: ReadonlyArray<readonly [string, string]>): Promise<{ session: string; name: string; present: boolean }[]> {
     const docker = (args: string[]) => new Promise<{ ok: boolean; stderr: string }>(resolve =>
       execFile(this.docker, args, (error, _stdout, stderr) => resolve({ ok: !error, stderr: String(stderr ?? '') })));
-    if ((await docker(['rm', '-f', ...owned.map(([, name]) => name)])).ok) return;
-    let left = 0, unknown = 0;
+    if ((await docker(['rm', '-f', ...owned.map(([, name]) => name)])).ok) return [];
+    const failed: { session: string; name: string; present: boolean }[] = [];
     for (const [session, name] of owned) {
       const probe = await docker(['container', 'inspect', '--format', '{{.Id}}', name]);
       if (!probe.ok && /no such (container|object)/i.test(probe.stderr)) continue;
-      if (probe.ok) left++; else unknown++;
-      this.started.set(session, Promise.resolve(name));
+      failed.push({ session, name, present: probe.ok });
     }
-    if (left || unknown) throw new Error(`tool containers not removed: ${left} still present, ${unknown} unknown`);
+    return failed;
+  }
+
+  private containerName(sessionId: string): string {
+    const raw = `${this.options.prefix}-${sessionId}`, name = raw.replace(/[^a-zA-Z0-9_.-]/g, '-');
+    if (name.length <= CONTAINER_NAME_MAX) return name;
+    // 只有超長才截斷；附完整名稱的短雜湊，讓只差尾端的兄弟會話（例如同批分支）不撞名。
+    return `${name.slice(0, CONTAINER_NAME_MAX - 9)}-${sha256(Buffer.from(raw)).slice(0, 8)}`;
   }
 
   private start(b: JobBinding): Promise<string> {
-    const name = `${this.options.prefix}-${b.sessionId}`.replace(/[^a-zA-Z0-9_.-]/g, '-').slice(0, 120);
+    const name = this.containerName(b.sessionId);
     const user = this.options.user ?? `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`;
     const args = ['run', '-d', '--init', '--name', name, '--network', this.options.network ?? 'none', '--user', user,
       '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', ...this.limitArgs, '-v', `${b.workDir}:${b.workDir}`,
@@ -191,6 +244,11 @@ export class ToolContainers implements JobContainers {
       ...(this.options.mounts ?? []).flatMap(m => ['-v', `${m.source}:${m.target}:ro`]), this.options.image, 'sleep', 'infinity'];
     return new Promise((resolve, reject) => execFile(this.docker, args, error => error ? reject(new JobRefused('tool container')) : resolve(name)));
   }
+}
+
+function notRemoved(failed: ReadonlyArray<{ present: boolean }>): Error {
+  const left = failed.filter(entry => entry.present).length;
+  return new Error(`tool containers not removed: ${left} still present, ${failed.length - left} unknown`);
 }
 
 // $0 is the job id; "$@" is argv. A missing program leaves a marker so the host reports failed_to_start, not the
@@ -202,6 +260,8 @@ interface Job {
   id: string;
   sessionId: string;
   challengeId: string;
+  /** 由分支會話啟動：占用分支的每題名額。 */
+  branch: boolean;
   state: JobState;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
@@ -218,8 +278,8 @@ interface Job {
   abort?: () => void;
   signalOwner?: AbortSignal;
   container?: string;
-  /** 只有 probes job 有：已開始 probe 的摘要、各串流是否每個 probe 都讀到 EOF，以及中止所有在途 probe 的入口。 */
-  probes?: { results: JobProbeResult[]; streamsComplete: { stdout: boolean; stderr: boolean }; kill?: (state: 'timed_out' | 'cancelled') => void };
+  /** 只有 probes job 有：已開始 probe 的摘要、各串流是否每個 probe 都讀到 EOF、中止所有在途 probe 的入口，以及落定前的一次性統計回報。 */
+  probes?: { results: JobProbeResult[]; streamsComplete: { stdout: boolean; stderr: boolean }; kill?: (state: 'timed_out' | 'cancelled') => void; report?: () => void };
 }
 
 export class JobManager {
@@ -233,9 +293,9 @@ export class JobManager {
   /** Starts a job; returns its handle, and its exit code if it ends within `wait_ms`. */
   async run(binding: JobBinding, args: Record<string, unknown>, operation?: JobOperation) {
     if (args.probes !== undefined) {
-      if (args.argv !== undefined) throw new JobRefused('probes');
-      if (args.parallel !== undefined && typeof args.parallel !== 'boolean') throw new JobRefused('probes');
-      return this.runProbes(binding, checkProbes(args.probes), args.parallel === true, args, operation);
+      // `parallel` 開關已移除：多 probe 一律並行，殘留的鍵直接拒絕，不靜默忽略。
+      if (args.argv !== undefined || args.parallel !== undefined) throw new JobRefused('probes');
+      return this.runProbes(binding, checkProbes(args.probes), args, operation);
     }
     operation?.signal.throwIfAborted();
     const argv = checkArgv(args.argv);
@@ -266,7 +326,7 @@ export class JobManager {
       detached: true
     }); } catch (error) { closeStream(stdout); closeStream(stderr); throw error; }
     const job: Job = {
-      id, sessionId: binding.sessionId, challengeId: binding.challengeId, state: 'running',
+      id, sessionId: binding.sessionId, challengeId: binding.challengeId, branch: binding.role === 'branch', state: 'running',
       exitCode: null, signal: null, child, reapIncomplete: false, settled: false, container,
       stdout, stderr,
       exited: deferred(), closed: deferred(), done: deferred()
@@ -297,12 +357,13 @@ export class JobManager {
   }
 
   /**
-   * 批次 probes：同一個 job id 與串流內執行 1–16 個具名 argv；parallel 時最多 4 路並行。
+   * 批次 probes：同一個 job id 與串流內執行 1–16 個具名 argv，最多 `PROBE_PARALLEL_LIMIT` 路並行。
    * 每個 probe 各自捕獲 stdout／stderr（各最多 JOB_OUTPUT_LIMIT）與獨立 timeout，完成後依輸入順序
    * 寫入 job 串流並附 host 分隔標記；deadline／取消中止所有在途 probe，未開始的不列入摘要。
    * 自然結束、逾時與中止都走同一個冪等收尾：回收行程群組（容器內另查缺指令並清 pid 檔）、確認管線是否讀到 EOF，才寫摘要。
    */
-  private async runProbes(binding: JobBinding, probes: JobProbeSpec[], parallel: boolean, args: Record<string, unknown>, operation?: JobOperation) {
+  private async runProbes(binding: JobBinding, probes: JobProbeSpec[], args: Record<string, unknown>, operation?: JobOperation) {
+    const limit = Math.min(PROBE_PARALLEL_LIMIT, probes.length);
     operation?.signal.throwIfAborted();
     const timeoutMs = boundedInt(args.timeout_ms, DEFAULT_TIMEOUT_MS, 1, MAX_TIMEOUT_MS, 'timeout');
     const waitMs = boundedInt(args.wait_ms, DEFAULT_WAIT_MS, 0, MAX_WAIT_MS, 'wait');
@@ -318,7 +379,7 @@ export class JobManager {
     let stderr: Stream;
     try { stderr = openStream(join(dir, 'stderr.bin')); } catch (error) { closeStream(stdout); throw error; }
     const job: Job = {
-      id, sessionId: binding.sessionId, challengeId: binding.challengeId, state: 'running',
+      id, sessionId: binding.sessionId, challengeId: binding.challengeId, branch: binding.role === 'branch', state: 'running',
       exitCode: null, signal: null, reapIncomplete: false, settled: false, container,
       stdout, stderr, probes: { results: [], streamsComplete: { stdout: true, stderr: true } },
       exited: deferred(), closed: deferred(), done: deferred()
@@ -334,6 +395,8 @@ export class JobManager {
       exitedNaturally: boolean; stdoutComplete: boolean; stderrComplete: boolean;
       closed: Deferred; settling?: Promise<void>;
       timer?: NodeJS.Timeout; done: Deferred; kill: () => Promise<void>;
+      /** 單調時鐘：取得 pid 的時間與行程結束時間（收尾時仍無 exit 就取收尾開始時間，不含回收期）。 */
+      spawnedAt?: number; exitedAt?: number;
     };
     const emptyCapture = (): Capture => ({ chunks: [], bytes: 0, truncated: false });
     const collect = (cap: Capture, chunk: Buffer) => {
@@ -351,6 +414,7 @@ export class JobManager {
     const signals: (NodeJS.Signals | null)[] = probes.map(() => null);
     const pending = new Map<number, { out: Capture; err: Capture }>();
     const active = new Set<Active>();
+    const launched: Active[] = [];
     const killPromises: Promise<void>[] = [];
     let emitted = 0, next = 0, anyFailed = false, anyTimedOut = false;
     const stateOf = (): JobState => job.state;
@@ -423,7 +487,7 @@ export class JobManager {
     };
     // done 必定落定：非預期錯誤經 launch() 交給 pool.catch，不懸掛，也不成為未處理的 rejection。
     const settleProbe = (run: Active): Promise<void> => run.settling ??= (async () => {
-      const child = run.child!;
+      const child = run.child!, settleStartedAt = performance.now();
       try {
         if (run.timer) clearTimeout(run.timer);
         // 沒有 pid 就是啟動失敗（例如主機模式缺指令），沒有行程群組要收尾。
@@ -438,6 +502,7 @@ export class JobManager {
         }
         run.stdoutComplete = run.failedToStart || (child.stdout?.readableEnded ?? true);
         run.stderrComplete = run.failedToStart || (child.stderr?.readableEnded ?? true);
+        run.exitedAt ??= settleStartedAt;
         complete(run, run.failedToStart);
       } catch (error) {
         run.done.reject(error);
@@ -459,6 +524,7 @@ export class JobManager {
         const incomplete = container ? (await this.reapContainerProbe(run.child, container, run.key, false)).incomplete : await this.killHostProbe(run.child);
         if (incomplete) job.reapIncomplete = true;
       };
+      launched.push(run);
       let child: ChildProcess;
       try { child = childFor(probe, run.key); } catch {
         run.failedToStart = run.stdoutComplete = run.stderrComplete = true;
@@ -466,10 +532,12 @@ export class JobManager {
         return run.done.promise;
       }
       run.child = child;
+      if (child.pid !== undefined) run.spawnedAt = performance.now();
       active.add(run);
       child.stdout!.on('data', (chunk: Buffer) => collect(run.out, chunk));
       child.stderr!.on('data', (chunk: Buffer) => collect(run.err, chunk));
       child.once('exit', (code, signal) => {
+        run.exitedAt ??= performance.now();
         run.exitCode = code; run.signal = signal;
         run.exitedNaturally = !run.timedOut && stateOf() === 'running';
         void settleProbe(run);
@@ -490,10 +558,23 @@ export class JobManager {
         await launch(index, probes[index]!);
       }
     };
+    job.probes!.report = () => {
+      if (!operation?.onProbesSettled) return;
+      const started = launched.filter(run => run.spawnedAt !== undefined && !run.failedToStart);
+      operation.onProbesSettled({
+        job: id, probes: probes.length, started: started.length, failedToStart: launched.filter(run => run.failedToStart).length, concurrencyCap: limit,
+        maxConcurrent: peakOverlap(started.map(run => ({ start: run.spawnedAt!, end: run.exitedAt ?? performance.now() }))), state: job.state
+      });
+    };
     // 註冊前就已中止時不啟動任何 probe；放在收尾函式宣告之後。
     if (operation?.signal.aborted) onAbort();
+    // 呼叫端拿到 running 就回傳後，工具層的計時器與訊號轉發已清掉，run 截止只能由 job 自己收尾；逐 probe 時限照舊。
+    else if (operation && Number.isFinite(operation.deadline)) {
+      const remaining = operation.deadline - Date.now();
+      if (remaining <= 0) requestStop('timed_out');
+      else job.timer = setTimeout(() => requestStop('timed_out'), Math.min(2 ** 31 - 1, remaining));
+    }
     const pool = (async () => {
-      const limit = parallel ? Math.min(PROBE_PARALLEL_LIMIT, probes.length) : 1;
       await Promise.all(Array.from({ length: limit }, () => worker()));
       await Promise.all(killPromises);
       operation?.signal.removeEventListener('abort', onAbort);
@@ -577,6 +658,33 @@ export class JobManager {
     await Promise.all(jobs.map(j => j.done.promise));
   }
 
+  /**
+   * 分支會話結束後的即時回收：先停它的 job、移除它的容器，確認回收後才釋放 job 記錄。
+   * 超過 `waitMs` 回 'pending' 讓呼叫端先走，回收在背景繼續；容器仍在記錄裡，run 結尾 removeAll 會再試。
+   */
+  async cleanupSession(sessionId: string, waitMs?: number): Promise<'done' | 'pending'> {
+    const work = (async () => {
+      await this.cancelAll(sessionId);
+      const containers = this.options.containers;
+      await containers?.remove?.(sessionId);
+      this.releaseSession(sessionId, containers?.remove !== undefined);
+      return 'done' as const;
+    })();
+    if (waitMs === undefined) return work;
+    // 逾時之後才失敗的回收，由 run 結尾的 removeAll 回報。
+    work.catch(() => {});
+    let timer: NodeJS.Timeout | undefined;
+    try { return await Promise.race([work, new Promise<'pending'>(resolve => { timer = setTimeout(() => resolve('pending'), waitMs); })]); }
+    finally { clearTimeout(timer); }
+  }
+
+  /** 容器已確認移除時其中的行程必然結束，記錄（含 reapIncomplete）可釋放；否則只有沒有容器且整個會話乾淨落定才釋放，不掩蓋未回收的行程。 */
+  private releaseSession(sessionId: string, containerRemoved: boolean): void {
+    const own = [...this.jobs.values()].filter(job => job.sessionId === sessionId);
+    if (!containerRemoved && (this.options.containers || own.some(job => !job.settled || job.reapIncomplete))) return;
+    for (const job of own) if (job.settled) this.jobs.delete(job.id);
+  }
+
   private own(binding: JobOwner, handle: unknown): Job {
     const job = typeof handle === 'string' ? this.jobs.get(handle) : undefined;
     if (!job || job.sessionId !== binding.sessionId || job.challengeId !== binding.challengeId) throw new JobRefused('job handle');
@@ -586,7 +694,9 @@ export class JobManager {
   private assertCapacity(binding: JobBinding) {
     const active = [...this.jobs.values()].filter(job => !job.settled || job.reapIncomplete);
     if (active.filter(job => job.sessionId === binding.sessionId).length >= SESSION_JOB_LIMIT) throw new JobRefused('session job limit');
-    if (active.filter(job => job.challengeId === binding.challengeId).length >= CHALLENGE_JOB_LIMIT) throw new JobRefused('challenge job limit');
+    const challenge = active.filter(job => job.challengeId === binding.challengeId);
+    if (binding.role === 'branch' && challenge.filter(job => job.branch).length >= BRANCH_JOB_LIMIT) throw new JobRefused('branch job limit');
+    if (challenge.length >= CHALLENGE_JOB_LIMIT) throw new JobRefused('challenge job limit');
   }
 
   /** Whitelist only: no provider, RPC or platform credential is ever passed to a job. */
@@ -725,6 +835,10 @@ export class JobManager {
     if (!job.stderr.inputComplete) job.child?.stderr?.destroy();
     closeStream(job.stdout);
     closeStream(job.stderr);
+    const report = job.probes?.report;
+    if (job.probes) delete job.probes.report;
+    // 落定前回報一次；紀錄寫不進去由 trace.onFailure 停止 run，不能擋住 done。
+    try { report?.(); } catch { /* 見上 */ }
     job.settled = true;
     job.done.resolve();
   }

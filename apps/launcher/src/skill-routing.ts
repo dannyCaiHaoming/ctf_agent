@@ -189,7 +189,76 @@ export const SKILL_ROUTE_RULES: readonly SkillRouteRule[] = [
       sig('node-merge-sink', 3, ['lodash.merge', 'qs.parse', 'deepmerge', 'object.assign'])], 7, 2,
     [['proto-pollution'], ['node-merge-sink']]),
   rule('proxy-infra-cve', 'web-cve-playbook', 'references/cve-http-proxy-auth.md', 59,
-    [sig('infra-cve', 5, ['x-jenkins', 'grafana', 'cve-2021-41773', 'cve-2021-42013', 'cve-2021-43798', 'cve-2024-23897', 'apisix', 'cve-2026-39999', 'cve-2026-34486', 'cve-2026-142748'])], 5, 1, [['infra-cve']])
+    [sig('infra-cve', 5, ['x-jenkins', 'grafana', 'cve-2021-41773', 'cve-2021-42013', 'cve-2021-43798', 'cve-2024-23897', 'apisix', 'cve-2026-39999', 'cve-2026-34486', 'cve-2026-142748'])], 5, 1, [['infra-cve']]),
+
+  // 5) 帶外通道收取、競態條件與 JVM 寫檔升級：各需明確指紋或同一次觀察內的組合。
+  //    刻意不含 synchronized／serializable、單獨的 transfer 與單一寫入呼叫，避免一般 Java 文字、
+  //    transfer-encoding 標頭與一般上傳／建置腳本誤觸發。
+  rule('callback-exfil-and-flag-enum', 'web-exploitation', 'references/post-rce-and-host-boundary.md', 76,
+    [
+      sig('callback-channel-created', 5, ['ctf_callback_create protocol=http', 'ctf_callback_create protocol=tcp']),
+      sig('oob-exfil-clue', 5, ['ctf_callback_create', 'ctf_callback_poll', 'oob exfil', 'out-of-band', 'blind rce', 'blind ssrf', 'blind xxe', 'dnslog', 'interactsh', 'callback channel']),
+      sig('oob-channel-term', 3, ['callback_url', 'callbackurl', 'exfiltrate', 'exfil', 'oob_url', 'webhook_url']),
+      sig('oob-outbound-context', 2, ['curl ', 'wget ', 'nc ', 'http.client', 'urllib', 'fetch('])
+    ], 5, 1, [['callback-channel-created', 'oob-exfil-clue', 'oob-channel-term']]),
+  rule('race-condition-exploit', 'web-exploitation', 'references/race-condition.md', 64,
+    [
+      sig('race-explicit', 5, ['race condition', 'race_condition', 'toctou', 'time-of-check', 'time of check', 'single-packet', 'single packet', '競態', '競爭條件', '條件競爭', '並發請求', '併發請求', '並發漏洞', '併發漏洞', '並發兌換', '併發兌換', '並發寫入', '併發寫入']),
+      sig('concurrency-hint', 3, ['併發', '並發', 'concurrent request', 'concurrency', 'asyncio.gather', 'threadpoolexecutor', 'threading.barrier', 'promise.all', 'sync.mutex', 'reentrantlock', 'for update', 'isolation level']),
+      sig('check-then-act-context', 3, ['redeem', 'coupon', 'voucher', 'balance', 'withdraw', 'transfer(', 'transfer ', 'quota', 'rate limit', 'ratelimit', 'one-time', 'once_only', 'already_used', 'used_count', 'tempfile', 'unlink(', 'os.remove(', 'check_balance', 'deduct', '餘額', '優惠券', '折價券', '兌換', '轉帳', '扣款', '限次', '先查後改', '暫存檔'])
+    ], 5, 1, [['race-explicit', 'concurrency-hint']]),
+  rule('jvm-file-write-exec', 'web-exploitation', 'references/file-write-to-exec.md', 78,
+    [
+      sig('jvm-write-sink', 3, ['files.write', 'fileoutputstream', 'filewriter', 'filechannel', 'bufferedwriter', 'transferto', 'jaroutputstream', 'zipinputstream', 'zipentry', 'files.copy', 'file_put_contents', 'writefile', 'writefilesync', 'write_bytes', 'write_text', 'upload.save']),
+      sig('jvm-jar-class-target', 4, ['urlclassloader', 'jarfile', 'jarentry', 'jarurlconnection', 'jar:file:', 'boot-inf/lib', 'web-inf/lib', 'web-inf/classes', 'meta-inf/services', 'serviceloader', 'java.class.path', 'javaagent', 'defineclass', 'class.forname', 'loadclass', 'getclassloader', 'classloader']),
+      sig('jvm-class-init-cache', 4, ['<clinit>', 'static initializer', 'class cache', 'classloader cache', 'noclassdeffounderror', 'classformaterror', 'linkageerror', 'unsupportedclassversionerror', 'lazy class', '惰性載入', '類別快取', '類快取', 'static 初始化', '靜態初始化', 'jar 覆寫']),
+      // 只匹配 Java 靜態初始化區塊；\s* 是單一量詞，沒有回溯風險。
+      sigPattern('jvm-class-init-cache', 4, /\bstatic\s*\{/)
+    ], 7, 2, [['jvm-write-sink', 'jvm-class-init-cache'], ['jvm-jar-class-target', 'jvm-class-init-cache']]),
+
+  // 6) 認證流程與業務邏輯工作流：明確認證復原／鎖定／MFA 指紋或業務邏輯／狀態機／折抵指紋即可單獨觸發；
+  //    表面線索（速率限制標頭、驗證碼、交易實體）必須在同一筆觀察內配上強語境才達門檻，
+  //    弱語境（password／session、verified／balance／price 等）只配表面線索仍低於門檻，
+  //    避免一般登入表單、限流 API、商品 JSON、git checkout 與負載平衡說明誤觸發。
+  //    刻意不收裸 checkout（git checkout）與 set-cookie（回應標頭已去敏且隨處可見）。
+  rule('auth-account-takeover', 'web-exploitation', 'references/auth-and-account-flows.md', 63,
+    [
+      sig('auth-flow-explicit', 5, [
+        'password reset', 'reset_password', 'reset-password', 'forgot_password', 'forgot-password', 'reset_token', 'resettoken',
+        'account takeover', 'session fixation', 'totp_secret', 'otp_code', 'verify_otp', 'verify-otp', 'two-factor', 'two_factor',
+        '2fa_code', 'mfa_code', 'login_attempts', 'failed_attempts', 'max_attempts', 'account_locked',
+        '密碼重設', '重設密碼', '帳號接管', '會話固定', '多因素認證', '速率限制'
+      ]),
+      sig('auth-surface-hint', 3, [
+        'forgot password', 'change_password', 'set_password', 'verify_code', 'verification_code', 'magic_link', 'remember_me',
+        'lockout', 'too many requests', 'retry-after', 'x-ratelimit', 'rate_limit', 'rate-limit', 'ratelimiter', 'brute force',
+        'bruteforce', 'totp', 'pyotp', 'speakeasy', 'authenticator', 'session_id', 'sessionid',
+        '驗證碼', '帳號鎖定', '暴力破解'
+      ]),
+      // 強認證語境受詞界限制：只有獨立詞（login／mfa／otp）才算，user_login、mfa_required 這類識別字不算。
+      sig('auth-mechanism-context', 2, ['login', 'signin', 'sign_in', 'credential', 'mfa', '2fa', 'otp']),
+      sig('auth-weak-context', 1, ['password', 'passwd', 'session'])
+    ], 5, 1, [['auth-flow-explicit', 'auth-surface-hint']]),
+  rule('business-logic-workflow', 'web-exploitation', 'references/business-logic-flaws.md', 63,
+    [
+      sig('bizlogic-explicit', 5, [
+        'business logic', 'business_logic', 'workflow bypass', 'state machine', 'state_machine', 'step bypass', 'price manipulation',
+        'negative quantity', 'negative amount', 'discount_code', 'promo_code', 'gift_card', 'giftcard', 'apply_coupon', 'redeem_coupon',
+        '業務邏輯', '工作流程', '狀態機', '負數金額', '重複折抵'
+      ]),
+      sig('bizlogic-domain-entity', 3, [
+        'shopping_cart', 'cart_items', 'unit_price', 'total_price', 'subtotal', 'coupon_code', 'voucher_code', 'redeem_code',
+        'insufficient_balance', 'insufficient balance', 'insufficient_funds', 'insufficient funds', 'wallet_balance', 'credit_balance',
+        'order_status', 'payment_status', 'refund_amount', 'order_step', 'workflow_step',
+        '餘額不足', '結帳', '購物車', '折價券', '優惠券'
+      ]),
+      sig('bizlogic-invariant-check', 3, [
+        'quantity', 'discount', 'refund', 'deduct', 'withdraw', 'already_used', 'used_count', 'usage_limit', 'max_uses', 'redeem',
+        'step_number', 'current_step', 'next_step',
+        '扣款', '退款', '限次', '已使用', '步驟'
+      ]),
+      sig('bizlogic-weak-invariant', 1, ['verified', 'approved', 'balance', 'amount', 'price', 'quota'])
+    ], 5, 1, [['bizlogic-explicit', 'bizlogic-domain-entity']])
 ];
 
 const includesOf = (signal: SkillSignal): string[] => signal.includes === undefined ? [] : Array.isArray(signal.includes) ? [...signal.includes] : [signal.includes as string];
@@ -442,7 +511,8 @@ function httpObservation(tool: string, toolCallId: string | undefined, result: R
 
 /**
  * 只掃描 solver 工具結果的欄位白名單；每筆/page 上限 32,768 字元。
- * 參數回聲、callback_poll、失敗結果與模型寫過的檔案都不列入觀察。
+ * `ctf_callback_create` 只取宿主產生的固定欄位（`channel` 存在、`protocol`、`returnPath`），不取 url／host／port／token。
+ * 參數回聲、`ctf_callback_poll`、失敗結果與模型寫過的檔案都不列入觀察。
  */
 export function extractScanObservations(records: readonly ToolScanRecord[], written: ReadonlySet<string> | readonly string[] = new Set(), redact?: (text: string) => string): ScanObservation[] {
   const writtenPaths: ReadonlySet<string> = written instanceof Set ? written : new Set(written);
@@ -530,6 +600,19 @@ export function extractScanObservations(records: readonly ToolScanRecord[], writ
           const observation = httpObservation(record.tool, callId, result, redact);
           if (observation) out.push(observation);
         }
+        break;
+      }
+      case 'ctf_callback_create': {
+        if (!isObject(value)) break;
+        const channel = asString(value.channel), protocol = asString(value.protocol);
+        if (!channel || (protocol !== 'http' && protocol !== 'tcp')) break;
+        const returnPath = asString(value.returnPath) ?? 'unknown';
+        // 只取宿主產生的固定列舉欄位，不納入 label（參數回聲）與實際 host／port／url／token。
+        out.push({
+          tool: record.tool,
+          ...(callId ? { toolCallId: callId } : {}),
+          text: `ctf_callback_create protocol=${protocol} returnPath=${returnPath}`
+        });
         break;
       }
       default:

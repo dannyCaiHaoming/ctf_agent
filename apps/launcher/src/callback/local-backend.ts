@@ -589,6 +589,12 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     return LocalPassiveCallbackBackend.stat(channel);
   }
 
+  /** O(1) read of the live counters; no I/O, no state change, so a caller can look before any poll merged them. */
+  peekChannelStat(token: string): CallbackChannelStat | undefined {
+    const channel = this.allChannels.get(token);
+    return channel ? LocalPassiveCallbackBackend.stat(channel) : undefined;
+  }
+
   async closeAll(): Promise<{ cleanupUnknown: boolean; channelStats: Record<string, CallbackChannelStat> }> {
     this.closedAll = true;
     const pendingStart = this.httpStartPromise?.catch(() => undefined);

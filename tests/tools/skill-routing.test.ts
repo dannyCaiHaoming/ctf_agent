@@ -371,4 +371,199 @@ describe('host scan observation whitelist', () => {
     const capped = extractScanObservations([record('ctf_workspace_read', { path: 'materials/page.txt', text: tooFar })]);
     expect(capped[0]!.text.length).toBe(32_768);
   });
+
+  it('reads only host-fixed fields of ctf_callback_create; poll, failed and malformed results stay out', () => {
+    const created = record('ctf_callback_create', {
+      channel: 'channel-uuid-1', protocol: 'http', url: 'url-should-not-appear', host: 'host-should-not-appear', port: 9,
+      returnPath: 'verified', untrusted: true, notice: 'notice-should-not-appear', token: 'token-should-not-appear'
+    }, { protocol: 'http', label: 'label-should-not-appear ObjectInputStream Fury' });
+    expect(extractScanObservations([created])).toEqual([{ tool: 'ctf_callback_create', toolCallId: 'call-1', text: 'ctf_callback_create protocol=http returnPath=verified' }]);
+    // 沒有 returnPath 時以 unknown 表示；TCP 通道同樣只取固定欄位。
+    expect(extractScanObservations([record('ctf_callback_create', { channel: 'channel-uuid-2', protocol: 'tcp', host: 'host-should-not-appear', port: 9 })])[0]!.text)
+      .toBe('ctf_callback_create protocol=tcp returnPath=unknown');
+    for (const value of [
+      { protocol: 'http', returnPath: 'verified' },
+      { channel: 'channel-uuid-3', protocol: 'ftp', returnPath: 'verified' },
+      'ctf_callback_create protocol=http returnPath=verified'
+    ]) expect(extractScanObservations([record('ctf_callback_create', value)])).toEqual([]);
+    expect(extractScanObservations([record('ctf_callback_create', { channel: 'channel-uuid-4', protocol: 'http' }, {}, 'c', true)])).toEqual([]);
+    expect(extractScanObservations([record('ctf_callback_poll', { channel: 'channel-uuid-1', events: [{ body: javaText }], totalEvents: 1 }, { channel: 'channel-uuid-1' })])).toEqual([]);
+
+    const router = new SkillRouter(new Set());
+    router.observe(extractScanObservations([created]));
+    expect(router.peekPending()?.key).toBe('web-exploitation/references/post-rce-and-host-boundary.md');
+  });
+});
+
+describe('gap-fill route rules: callback exfil, race condition and JVM file-write exec', () => {
+  const NEW_RULE_IDS = ['callback-exfil-and-flag-enum', 'race-condition-exploit', 'jvm-file-write-exec'];
+  const newRules = () => NEW_RULE_IDS.map(id => SKILL_ROUTE_RULES.find(rule => rule.id === id)!);
+  const silent = (text: string) => newRules().every(rule => evaluateRule(rule, text) === undefined);
+
+  it('routes each new fingerprint to its own reference', () => {
+    const cases: { id: string; text: string; expected: string }[] = [
+      { id: 'callback-clue', text: 'oob exfil via dnslog', expected: 'web-exploitation/references/post-rce-and-host-boundary.md' },
+      { id: 'callback-combo', text: 'callback_url = base; curl "$callback_url" -d @payload', expected: 'web-exploitation/references/post-rce-and-host-boundary.md' },
+      { id: 'race-explicit', text: 'race condition in coupon redeem flow', expected: 'web-exploitation/references/race-condition.md' },
+      { id: 'race-combo', text: 'asyncio.gather(*tasks) around the balance check', expected: 'web-exploitation/references/race-condition.md' },
+      { id: 'jvm-write-jar', text: 'FileOutputStream out = new FileOutputStream(jar); JarFile jar = new JarFile(path);', expected: 'web-exploitation/references/file-write-to-exec.md' },
+      { id: 'jvm-write-static', text: 'Files.write(Paths.get("x"), data); static { init(); }', expected: 'web-exploitation/references/file-write-to-exec.md' },
+      { id: 'jvm-jar-cache', text: 'JarFile jar; URLClassLoader loader; NoClassDefFoundError after jar 覆寫', expected: 'web-exploitation/references/file-write-to-exec.md' }
+    ];
+    for (const testCase of cases) {
+      const router = new SkillRouter(new Set());
+      router.observe([observation(testCase.text)]);
+      expect(drainAll(router), testCase.id).toEqual([testCase.expected]);
+    }
+  });
+
+  it('keeps audit negative cases and every holdout observation silent for the three new rules', () => {
+    for (const text of [
+      // 審計吸收：serializable／synchronized 與單獨的 transfer 不得湊成並發線索。
+      'class Account implements Serializable { long balance; }',
+      'transfer-encoding: chunked\nclass A implements Serializable {}',
+      'const metadata = { jwks_uri: "/keys", redirect_uri: "/callback" };',
+      '本系統支援併發處理', '並發量很大', 'await Promise.all(tasks)',
+      'account.balance -= amount', 'coupon code applied',
+      // 單一寫入呼叫、單一 classpath 目標或單一 static 區塊都不足以判定寫檔升級。
+      'Files.write(path, bytes)', 'WEB-INF/classes; ClassLoader.loadClass(name)', 'static { init(); }',
+      'function saveUpload(file, uploadPath) { writeFileSync(uploadPath, file.bytes); }',
+      "import { writeFileSync } from 'node:fs'; execFileSync('tsc'); writeFileSync('dist/app.js', 'x');",
+      'const callback_url = "/cb"', 'curl --silent "$target" -o out.bin', 'import urllib.request', "await fetch('/api/items')"
+    ]) expect(silent(text), text).toBe(true);
+
+    const fixture = JSON.parse(readFileSync(FIXTURE, 'utf8')) as { cases: { id: string; observations?: ScanObservation[]; scanRecords?: ToolScanRecord[] }[] };
+    const holdouts = fixture.cases.filter(item => item.id.startsWith('holdout-'));
+    expect(holdouts.length).toBeGreaterThanOrEqual(15);
+    for (const item of holdouts) {
+      for (const seen of item.scanRecords ? extractScanObservations(item.scanRecords) : (item.observations ?? [])) {
+        expect(silent(seen.text), `${item.id}: ${seen.text.slice(0, 48)}`).toBe(true);
+      }
+    }
+  });
+});
+
+describe('gap-fill-2 route rules: auth flows and business logic', () => {
+  const NEW_RULE_IDS = ['auth-account-takeover', 'business-logic-workflow'];
+  const newRules = () => NEW_RULE_IDS.map(id => SKILL_ROUTE_RULES.find(rule => rule.id === id)!);
+  const silent = (text: string) => newRules().every(rule => evaluateRule(rule, text) === undefined);
+
+  it('routes each new fingerprint to its own reference', () => {
+    const cases: { id: string; text: string; ruleId: string; expected: string; tags: string[] }[] = [
+      {
+        id: 'auth-reset-token', ruleId: 'auth-account-takeover', expected: 'web-exploitation/references/auth-and-account-flows.md',
+        tags: ['auth-flow-explicit'],
+        text: 'def reset_password(token):\n    user = User.query.filter_by(reset_token=token).first()\n    return user'
+      },
+      {
+        id: 'auth-429-retry-after-login', ruleId: 'auth-account-takeover', expected: 'web-exploitation/references/auth-and-account-flows.md',
+        tags: ['auth-surface-hint', 'auth-mechanism-context'],
+        text: 'HTTP/1.1 429 Too Many Requests\nRetry-After: 60\nContent-Type: application/json\n\n{"error":"too many requests","detail":"POST /login throttled"}'
+      },
+      {
+        id: 'auth-mfa-otp-login', ruleId: 'auth-account-takeover', expected: 'web-exploitation/references/auth-and-account-flows.md',
+        tags: ['auth-flow-explicit', 'auth-mechanism-context'],
+        text: 'if not verify_otp(user, otp_code):\n    return "mfa required"\nlogin_user(user)'
+      },
+      {
+        id: 'auth-lockout-counters', ruleId: 'auth-account-takeover', expected: 'web-exploitation/references/auth-and-account-flows.md',
+        tags: ['auth-flow-explicit'],
+        text: 'if failed_attempts >= max_attempts:\n    account_locked = True'
+      },
+      {
+        id: 'bizlogic-apply-coupon', ruleId: 'business-logic-workflow', expected: 'web-exploitation/references/business-logic-flaws.md',
+        tags: ['bizlogic-explicit'],
+        text: 'cart = apply_coupon(cart, promo_code)'
+      },
+      {
+        id: 'bizlogic-wallet-quantity', ruleId: 'business-logic-workflow', expected: 'web-exploitation/references/business-logic-flaws.md',
+        tags: ['bizlogic-domain-entity', 'bizlogic-invariant-check'],
+        text: 'if wallet_balance < quantity * unit_price:\n    return {"error": "insufficient balance"}'
+      },
+      {
+        id: 'bizlogic-order-step', ruleId: 'business-logic-workflow', expected: 'web-exploitation/references/business-logic-flaws.md',
+        tags: ['bizlogic-domain-entity', 'bizlogic-invariant-check'],
+        text: 'if order_status != "paid" and current_step < 3:\n    reject()'
+      },
+      {
+        id: 'bizlogic-state-machine', ruleId: 'business-logic-workflow', expected: 'web-exploitation/references/business-logic-flaws.md',
+        tags: ['bizlogic-explicit'],
+        text: '// business logic: the state machine lets the payment step be skipped'
+      }
+    ];
+    for (const testCase of cases) {
+      const rule = SKILL_ROUTE_RULES.find(item => item.id === testCase.ruleId)!;
+      expect(rule, testCase.id).toMatchObject({ skill: 'web-exploitation', priority: 63, minScore: 5, minDistinctSignals: 1 });
+      expect(`${rule.skill}/${rule.file}`, testCase.id).toBe(testCase.expected);
+      const evaluation = evaluateRule(rule, testCase.text);
+      expect(evaluation, testCase.id).toBeDefined();
+      expect(evaluation!.score, testCase.id).toBeGreaterThanOrEqual(5);
+      expect(evaluation!.matchedTags, testCase.id).toEqual(expect.arrayContaining(testCase.tags));
+      const router = new SkillRouter(new Set());
+      router.observe([observation(testCase.text)]);
+      expect(drainAll(router), testCase.id).toContain(testCase.expected);
+    }
+  });
+
+  it('orders same-priority same-score matches by rule id', () => {
+    const text = 'const doc = \'<!ENTITY xxe SYSTEM "file://local.dtd">\'; // business logic state machine';
+    const business = evaluateRule(SKILL_ROUTE_RULES.find(rule => rule.id === 'business-logic-workflow')!, text);
+    const xxe = evaluateRule(SKILL_ROUTE_RULES.find(rule => rule.id === 'xxe-xml')!, text);
+    expect(business?.score).toBe(5);
+    expect(xxe?.score).toBe(5);
+    const router = new SkillRouter(new Set());
+    router.observe([observation(text)]);
+    expect(drainAll(router)).toEqual([
+      'web-exploitation/references/business-logic-flaws.md',
+      'web-exploitation/references/xxe-and-xml-parsers.md'
+    ]);
+  });
+
+  it('keeps audit negative cases and every holdout observation silent for the two new rules', () => {
+    for (const text of [
+      // 一般登入表單：只有強語境（login）與弱語境（password），缺必要組且分數不足。
+      '<form action="/login" method="post">\n  <input name="username">\n  <input name="password" type="password">\n</form>',
+      // 無認證語境的速率限制標頭：只命中表面線索。
+      'HTTP/1.1 429 Too Many Requests\nRetry-After: 60\nContent-Type: application/json\n\n{"detail":"slow down"}',
+      'HTTP/1.1 200 OK\nX-RateLimit-Limit: 1000\nX-RateLimit-Remaining: 0\nContent-Type: application/json\n\n{"items":[{"id":1,"name":"widget"}]}',
+      // 表面線索只配弱語境（session／password）：3 + 1 = 4。
+      'HTTP/1.1 429 Too Many Requests\nRetry-After: 60\n\n{"detail":"session expired"}',
+      'HTTP/1.1 429 Too Many Requests\nRetry-After: 60\n\n{"detail":"password is required for this operation"}',
+      'X-RateLimit-Limit: 100\nX-RateLimit-Remaining: 0\n\n{"session":"abc"}',
+      'from flask import Flask, session\nfrom flask_limiter import Limiter\nfrom flask_limiter.util import get_remote_address\napp = Flask(__name__)\nratelimiter = Limiter(get_remote_address, app=app, default_limits=["200 per day", "50 per hour"])\n@app.post("/api/items")\n@ratelimiter.limit("10 per minute")\ndef create_item():\n    session["last_item"] = "x"\n    return {"ok": True}',
+      // 詞界：user_login／mfa_required 這類識別字不算強語境。
+      'Retry-After: 60\n{"detail":"user_login throttled"}',
+      'Retry-After: 60\n{"detail":"mfa_required"}',
+      // 一般商品 JSON：只有不變量檢查與弱不變量詞，缺必要組。
+      '{"items":[{"id":1,"name":"widget","price":10,"quantity":2,"discount":0,"balance":0}]}',
+      '{"wallet_balance": 100, "amount": 25}',
+      // 單獨的結帳連結或購物車欄位：沒有任何不變量檢查。
+      '<a href="/checkout">Proceed</a>',
+      '<a href="/cart">cart_items</a>',
+      // 開發與運維文本：git checkout、核准環境、價目表與負載平衡。
+      'git checkout main\n# verified by CI; approved by review; see docs/price-list.md',
+      'git checkout "$CI_COMMIT_REF_NAME"\nenvironment: approved',
+      'checkout the branch; the load balancer spreads balance traffic across nodes',
+      'GET /oauth/authorize?client_id=app&verified=true\n<a href="/checkout">Buy</a>',
+      // 第一輪競態樣本與 callback 欄位：只含裸詞 balance／redeem／verified。
+      'race condition in coupon redeem flow',
+      'asyncio.gather(*tasks) around the balance check',
+      'TOCTOU: race condition between balance check and coupon redeem',
+      'ctf_callback_create protocol=http returnPath=verified',
+      'class Account implements Serializable { long balance; }',
+      'account.balance -= amount',
+      'coupon code applied',
+      // JWT／OAuth 樣本不帶任何認證流程指紋。
+      'const token = req.headers.authorization;\nconst claims = jwt.verify(token, publicKey);\nconst metadata = { jwks_uri: "/keys", redirect_uri: "/callback" };\n'
+    ]) expect(silent(text), text).toBe(true);
+
+    const fixture = JSON.parse(readFileSync(FIXTURE, 'utf8')) as { cases: { id: string; observations?: ScanObservation[]; scanRecords?: ToolScanRecord[] }[] };
+    const holdouts = fixture.cases.filter(item => item.id.startsWith('holdout-'));
+    expect(holdouts.length).toBeGreaterThanOrEqual(15);
+    for (const item of holdouts) {
+      for (const seen of item.scanRecords ? extractScanObservations(item.scanRecords) : (item.observations ?? [])) {
+        expect(silent(seen.text), `${item.id}: ${seen.text.slice(0, 48)}`).toBe(true);
+      }
+    }
+  });
 });

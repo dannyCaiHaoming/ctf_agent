@@ -18,7 +18,7 @@
         "wallClockMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "整個 run 的時間上限。" },
         "maxSteps": { "type": "integer", "minimum": 1, "description": "模型請求總數上限，含重試與壓縮。" },
         "maxToolJobs": { "type": "integer", "minimum": 1, "description": "ctf_job_run 總數上限，含驗證者的 job。" },
-        "maxObservableTokens": { "type": "integer", "minimum": 1, "description": "input + output tokens 上限；不計快取讀寫。" },
+        "maxObservableTokens": { "type": "integer", "minimum": 1, "description": "input + output tokens 軟上限；不計快取讀寫。准入只預留輸出上限，input 結算時才計入，超限後拒絕後續准入；超額上界是當時在途請求的未快取 input 總和，供應商沒回報用量時只算得出下界，實際超額可能更高。" },
         "httpRatePerSecond": { "type": "number", "exclusiveMinimum": 0, "default": 20 },
         "httpBurst": { "type": "integer", "minimum": 1, "default": 50 },
         "maxHttpHops": { "type": "integer", "minimum": 1, "default": 5000 },
@@ -33,8 +33,14 @@
         "allowCallbackRespond": { "type": "boolean", "default": false },
         "allowCallbackHttpStatic": { "type": "boolean", "default": false },
         "allowAsyncJobs": { "type": "boolean", "default": false },
-        "requireVerification": { "type": "boolean", "default": false, "description": "true 時沒有獨立驗證結果就不能提交。" }
-      }
+        "requireVerification": { "type": "boolean", "default": false, "description": "true 時沒有獨立驗證結果就不能提交。" },
+        "solverMaxBranches": { "type": "integer", "minimum": 0, "maximum": 5, "default": 0, "description": "每題同時在途的分支 solver 上限（自動與手動派發共用）；0 關閉。分支在背景與 lead 同時執行，只有時間上限，用量記在共用預算。" },
+        "solverBranchHttpMode": { "enum": ["readonly", "shared"], "default": "readonly", "description": "分支的目標 HTTP：readonly 只放行 GET／HEAD／OPTIONS 且無 body；shared 需 solverMaxBranches 大於 0。" },
+        "solverBranchAutoStart": { "type": "boolean", "default": true, "description": "每題開始時由宿主在背景派出通用調查分支，lead 不等它們；只在 solverMaxBranches 大於 0 時有效。" },
+        "maxConcurrentModelRequests": { "type": "integer", "minimum": 1, "maximum": 16, "description": "整個 run 同時在途的模型請求上限；省略且未啟用分支時不設上限，啟用分支而省略時為 min(16, solverMaxBranches + 2)。" }
+      },
+      "if": { "properties": { "solverBranchHttpMode": { "const": "shared" } }, "required": ["solverBranchHttpMode"] },
+      "then": { "required": ["solverMaxBranches"], "properties": { "solverMaxBranches": { "minimum": 1 } } }
     },
     "experience": {
       "type": "object", "additionalProperties": false,

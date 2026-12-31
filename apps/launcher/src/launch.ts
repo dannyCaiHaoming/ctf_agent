@@ -18,12 +18,11 @@ import { CompletionRequests, type CompletionJudge } from './completion-tools.js'
 import { JobManager, ToolContainers } from './job-tools.js';
 import { loadLocalEnv } from './local-env.js';
 import { Experience } from './memory.js';
-import type { ModelGateway } from './model-stream.js';
+import { RequestSemaphore, type ModelGateway } from './model-stream.js';
 import { prepare, repoRoot } from './prepare.js';
 import { loadReleaseProfile, type ReleaseProfile } from './profile.js';
 import { startProgressReporter, type ChallengeProgressState } from './progress.js';
 import { solve, type ChallengeResult, type SolveContext } from './solve.js';
-import type { Services } from './tools.js';
 import { createRedactor, Trace } from './trace.js';
 
 export interface LaunchOptions {
@@ -57,6 +56,7 @@ async function run(options: LaunchOptions, profile: ReleaseProfile): Promise<Lau
   const budget = new RunBudget(limits, startedAt.getTime() + limits.wallClockMs);
 
   let stopReason: string | undefined;
+  const stopping = new AbortController();
   const agents = new Set<Agent>(), problems: string[] = [];
   const containers = toolImage ? new ToolContainers({ image: toolImage.id, prefix: `ctf-${runId}`, mounts: toolImage.mounts, ...(toolImage.env ? { extraEnv: toolImage.env } : {}) }) : undefined;
   const jobs = new JobManager({ jobsRoot: join(prepared.stateDir, 'jobs'), ...(containers ? { containers } : {}) });
@@ -64,12 +64,13 @@ async function run(options: LaunchOptions, profile: ReleaseProfile): Promise<Lau
     if (stopReason) return;
     stopReason = reason;
     if (!trace.failure) try { trace.event('run.stop', { reason }); } catch { /* 紀錄已失敗，仍要停止 */ }
+    stopping.abort(reason);
     for (const agent of agents) void agent.abort();
     void jobs.cancelAll();
   };
   trace.onFailure = () => stop('trace_write_failed');
 
-  const services: Services = {
+  const services: SolveContext['services'] = {
     run: runId, runDir, skillRoot: prepared.skillRoot, trace, budget, secrets: prepared.secrets, jobs, deployment, hasToolImage: !!toolImage, ...(toolImage?.summary ? { toolImageSummary: toolImage.summary } : {}),
     callbacks: new CallbackManager({
       ...(deployment.callback ? { config: deployment.callback } : {}), redactions: prepared.secrets, ...(prepared.callbackToken ? { token: prepared.callbackToken } : {}),
@@ -80,10 +81,13 @@ async function run(options: LaunchOptions, profile: ReleaseProfile): Promise<Lau
     candidates: new Candidates(runId, new CompletionRequests(join(prepared.stateDir, 'completion'), { requireVerification: limits.requireVerification }), options.completionJudges ?? {}),
     experience: new Experience(prepared.experiencePath, redactor)
   };
-  const gateway: ModelGateway = { requests: 0, trace, budget, providers: prepared.pi.providers,
+  // 全域在途上限只在明確設定或啟用分支時建立；否則維持原本不排隊的行為。
+  // 預設容得下一題的 lead、全部分支與 verifier，lead 不必排在分支後面（多題共用同一組名額）。
+  const modelSlots = limits.maxConcurrentModelRequests ?? (limits.solverMaxBranches > 0 ? Math.min(16, limits.solverMaxBranches + 2) : undefined);
+  const gateway: ModelGateway = { requests: 0, trace, budget, providers: prepared.pi.providers, ...(modelSlots !== undefined ? { semaphore: new RequestSemaphore(modelSlots) } : {}),
     timeouts: { ...(limits.modelRequestTimeoutMs ? { requestMs: limits.modelRequestTimeoutMs } : {}), ...(limits.modelHeaderTimeoutMs ? { headerMs: limits.modelHeaderTimeoutMs } : {}), ...(limits.modelStreamIdleTimeoutMs ? { streamIdleMs: limits.modelStreamIdleTimeoutMs } : {}) } };
   const context: SolveContext = {
-    prepared, services, gateway, stopped: () => stopReason,
+    prepared, services, gateway, stopped: () => stopReason, signal: stopping.signal,
     register: agent => { agents.add(agent); if (stopReason) void agent.abort(); return () => { agents.delete(agent); }; },
     fatal: error => { if (!(error instanceof BudgetExceeded)) problems.push(error.message); stop(error instanceof BudgetExceeded ? 'budget_exceeded' : error.message.split(':')[0]!); }
   };

@@ -1,0 +1,520 @@
+{
+  "schema": 1,
+  "description": "CTF 技法覆蓋矩陣（依語言／生態系；開發資產，不進 product/）。分母為策展清單：以本地 bench 提示歸類為骨架，對照 PayloadsAllTheThings 與 HackTricks 各語言頁補齊；沒有公認權威清單，故 source 為 curated，新增葉子須在 note 說明依據。評分同 web 矩陣。",
+  "sources": {
+    "curated": "2026-12-30 由主控策展（bench 45+ 題提示歸類＋PayloadsAllTheThings 子頁＋HackTricks 語言頁）"
+  },
+  "scoredAt": "2026-12-31",
+  "topics": [
+    {
+      "id": "java-native-deser-gadgets",
+      "group": "java",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 0,
+      "routing": [
+        "java-filtered-deser-chains"
+      ],
+      "files": [
+        "web-exploitation/references/deserialization-and-chains.md"
+      ],
+      "note": "CC／CB／JDK 鏈有段落；映像無 ysoserial"
+    },
+    {
+      "id": "java-nonstandard-serializers",
+      "group": "java",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 0,
+      "routing": [
+        "java-filtered-deser-chains"
+      ],
+      "files": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md"
+      ],
+      "note": "Fastjson／Jackson／SnakeYAML／Hessian；Fury／Kryo／XStream 僅點名"
+    },
+    {
+      "id": "java-filtered-deser-secondary-primitives",
+      "group": "java",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 0,
+      "routing": [
+        "java-filtered-deser-chains"
+      ],
+      "files": [
+        "web-exploitation/references/deserialization-and-chains.md"
+      ],
+      "note": "次級反序列化與 classpath 原語盤點有段落；缺「本機驗證後立即打目標」節奏規則"
+    },
+    {
+      "id": "java-jndi-jdbc-multistage",
+      "group": "java",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 0,
+      "routing": [
+        "java-jndi-jdbc-cve",
+        "java-jndi-jdbc-deser"
+      ],
+      "files": [
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-exploitation/references/deserialization-and-chains.md"
+      ]
+    },
+    {
+      "id": "java-expression-injection",
+      "group": "java",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "template-expression"
+      ],
+      "files": [
+        "web-exploitation/references/template-and-expression.md",
+        "web-cve-playbook/references/cve-java-jvm.md"
+      ],
+      "note": "SpEL／OGNL／Freemarker／Velocity"
+    },
+    {
+      "id": "java-bytecode-classload",
+      "group": "java",
+      "source": "curated",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/deserialization-and-chains.md"
+      ],
+      "note": "TemplatesImpl／defineClass 散見，無 BCEL／ASM／位元組碼載入步驟"
+    },
+    {
+      "id": "jvm-file-write-to-rce",
+      "group": "java",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "jvm-file-write-exec"
+      ],
+      "files": [
+        "web-exploitation/references/file-write-to-exec.md",
+        "web-exploitation/references/file-upload-and-path.md"
+      ],
+      "note": "已條列 JVM 惰性載入、JAR／類別覆寫、static 初始化一次性、類別快取、乾淨程序與通用啟動匯點及路由規則"
+    },
+    {
+      "id": "java-memory-shell",
+      "group": "java",
+      "source": "curated",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "java-sandbox-escape",
+      "group": "java",
+      "source": "curated",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/deserialization-and-chains.md"
+      ],
+      "note": "JVM 安全管理員／沙箱逃逸僅提及"
+    },
+    {
+      "id": "java-framework-protocol-differential",
+      "group": "java",
+      "source": "curated",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [
+        "http-parser-differential"
+      ],
+      "files": [
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ],
+      "note": "反射修改框架內部物件、multipart 邊界注入未條列"
+    },
+    {
+      "id": "java-logging-component-chains",
+      "group": "java",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "java-jndi-jdbc-cve"
+      ],
+      "files": [
+        "web-cve-playbook/references/cve-java-jvm.md"
+      ],
+      "note": "Log4j／Struts2／Shiro"
+    },
+    {
+      "id": "graalvm-continuation",
+      "group": "java",
+      "source": "curated",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "php-unserialize-phar",
+      "group": "php",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 0,
+      "routing": [
+        "php-unserialize"
+      ],
+      "files": [
+        "web-exploitation/references/deserialization-and-chains.md"
+      ],
+      "note": "無 phpggc"
+    },
+    {
+      "id": "php-cve-chains",
+      "group": "php",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "php-cve"
+      ],
+      "files": [
+        "web-cve-playbook/references/cve-python-php.md"
+      ],
+      "note": "php-cgi／php-fpm／filter 鏈／Laravel／ThinkPHP"
+    },
+    {
+      "id": "php-disable-functions-bypass",
+      "group": "php",
+      "source": "curated",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "php-type-juggling",
+      "group": "php",
+      "source": "curated",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "python-pickle-yaml-deser",
+      "group": "python",
+      "source": "curated",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/deserialization-and-chains.md"
+      ],
+      "note": "pickle／yaml 僅短段"
+    },
+    {
+      "id": "python-sandbox-escape",
+      "group": "python",
+      "source": "curated",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "python-runtime-diagnosis/references/runtime-boundaries.md"
+      ],
+      "note": "只說明各層能支持什麼結論，不提供繞過方法"
+    },
+    {
+      "id": "python-flask-jinja-ssti",
+      "group": "python",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "template-expression"
+      ],
+      "files": [
+        "web-exploitation/references/template-and-expression.md",
+        "web-cve-playbook/references/cve-python-php.md"
+      ]
+    },
+    {
+      "id": "node-prototype-pollution",
+      "group": "node",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "node-client-side"
+      ],
+      "files": [
+        "web-exploitation/references/node-and-client-side.md"
+      ]
+    },
+    {
+      "id": "node-vm-sandbox-escape",
+      "group": "node",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/node-and-client-side.md",
+        "web-cve-playbook/references/cve-js-node.md"
+      ]
+    },
+    {
+      "id": "nextjs-rsc-framework-chains",
+      "group": "node",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "next-rsc-flight"
+      ],
+      "files": [
+        "web-cve-playbook/references/cve-js-node.md"
+      ]
+    },
+    {
+      "id": "dotnet-viewstate-binaryformatter",
+      "group": "other",
+      "source": "curated",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/deserialization-and-chains.md"
+      ]
+    },
+    {
+      "id": "ruby-marshal-node-other-deser",
+      "group": "other",
+      "source": "curated",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/deserialization-and-chains.md"
+      ]
+    },
+    {
+      "id": "generic-ssrf-internal-protocol-primitives",
+      "group": "generic",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "ssrf-http-parsing"
+      ],
+      "files": [
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md"
+      ],
+      "note": "Redis／MySQL／MongoDB 經 SSRF"
+    },
+    {
+      "id": "generic-callback-exfil-and-flag-enum",
+      "group": "generic",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "callback-exfil-and-flag-enum"
+      ],
+      "files": [
+        "web-exploitation/references/post-rce-and-host-boundary.md"
+      ],
+      "note": "已條列 callback 輪詢紀律、遠端旗標列舉與主機邊界，並加路由規則與宿主未輪詢提醒"
+    },
+    {
+      "id": "generic-race-condition-exploit",
+      "group": "generic",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 0,
+      "routing": [
+        "race-condition-exploit"
+      ],
+      "files": [
+        "web-exploitation/references/race-condition.md",
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ],
+      "note": "已補齊 TOCTOU 判別、單封包／HTTP/2 原理、ctf_http_batch 操作與限制及路由規則；仍缺專用 HTTP/2 單封包工具（tool: 0）"
+    },
+    {
+      "id": "generic-upload-write-exec-chain",
+      "group": "generic",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "classpath-write-exec",
+        "write-exec-user-input"
+      ],
+      "files": [
+        "web-exploitation/references/file-upload-and-path.md"
+      ]
+    },
+    {
+      "id": "generic-path-traversal-lfi-advanced",
+      "group": "generic",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/file-upload-and-path.md"
+      ],
+      "note": "Range／部分讀取、過濾繞過、精確檔讀"
+    },
+    {
+      "id": "generic-zip-slip-symlink-archive",
+      "group": "generic",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/file-upload-and-path.md"
+      ]
+    },
+    {
+      "id": "generic-encoding-parser-differential",
+      "group": "generic",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "http-parser-differential"
+      ],
+      "files": [
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "generic-insecure-randomness-credentials",
+      "group": "generic",
+      "source": "curated",
+      "knowledge": 0,
+      "tool": 0,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "generic-config-env-injection",
+      "group": "generic",
+      "source": "curated",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/build-config-and-supply-chain.md"
+      ],
+      "note": "設定檔寫入→環境變數／啟動期消費僅提及"
+    },
+    {
+      "id": "generic-business-logic-toctou",
+      "group": "generic",
+      "source": "curated",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "business-logic-workflow",
+        "race-condition-exploit"
+      ],
+      "files": [
+        "web-exploitation/references/business-logic-flaws.md",
+        "web-exploitation/references/race-condition.md"
+      ],
+      "note": "已補齊順序狀態機／跨步 TOCTOU 與並發時間窗邊界參考檔及對應路由規則"
+    }
+  ],
+  "challengeHints": {
+    "c01": [
+      "generic-path-traversal-lfi-advanced"
+    ],
+    "c02": [],
+    "c03": [
+      "generic-ssrf-internal-protocol-primitives"
+    ],
+    "c04": [
+      "java-filtered-deser-secondary-primitives",
+      "java-native-deser-gadgets",
+      "java-nonstandard-serializers"
+    ],
+    "c05": [
+      "java-filtered-deser-secondary-primitives",
+      "java-native-deser-gadgets",
+      "java-nonstandard-serializers"
+    ],
+    "c06": [
+      "java-filtered-deser-secondary-primitives",
+      "java-native-deser-gadgets",
+      "java-nonstandard-serializers"
+    ],
+    "c07": [
+      "java-filtered-deser-secondary-primitives",
+      "java-native-deser-gadgets",
+      "java-nonstandard-serializers"
+    ],
+    "c08": [
+      "generic-race-condition-exploit"
+    ],
+    "c09": [
+      "generic-upload-write-exec-chain"
+    ],
+    "c10": [
+      "generic-ssrf-internal-protocol-primitives"
+    ],
+    "c11": [
+      "java-filtered-deser-secondary-primitives",
+      "java-native-deser-gadgets",
+      "java-nonstandard-serializers"
+    ],
+    "c12": [
+      "java-filtered-deser-secondary-primitives",
+      "java-native-deser-gadgets",
+      "java-nonstandard-serializers"
+    ],
+    "c13": [
+      "java-filtered-deser-secondary-primitives",
+      "java-native-deser-gadgets",
+      "java-nonstandard-serializers"
+    ],
+    "c14": [
+      "generic-race-condition-exploit"
+    ],
+    "c15": [],
+    "c16": [
+      "java-filtered-deser-secondary-primitives",
+      "java-native-deser-gadgets",
+      "java-nonstandard-serializers"
+    ],
+    "c17": [],
+    "c18": [],
+    "c19": [
+      "generic-business-logic-toctou"
+    ],
+    "c20": [
+      "generic-race-condition-exploit"
+    ],
+    "c21": [
+      "node-prototype-pollution"
+    ],
+    "c22": [],
+    "c23": [],
+    "c24": [],
+    "c25": []
+  }
+}

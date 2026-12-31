@@ -642,3 +642,17 @@ describe('MVP-1 §2.2.2: CookieJar expiration, paths, redirect hygiene & use_coo
     expect(jar.header(new URL('http://example.test/admin/panel'))).toBe('root=r1; dup=root');
   });
 });
+
+describe('branch read-only method allowlist', () => {
+  it('sends GET, HEAD and OPTIONS and refuses every other method before connecting', async () => {
+    const adapter = createHttpTools({ target: authOrigin, jar: new CookieJar(), workDir: root, allowedMethods: ['GET', 'HEAD', 'OPTIONS'] });
+    let call = 0;
+    const send = (args: Record<string, unknown>) => adapter.request({ url: `${authOrigin}/`, ...args }, {
+      run: 'readonly-fixture', sessionID: 'branch', callID: String(++call), signal: new AbortController().signal, deadline: Date.now() + 60_000
+    });
+    for (const method of [undefined, 'GET', 'head', 'OPTIONS']) expect((await send(method ? { method } : {})).status).toBe(200);
+    const served = authorized.requests;
+    for (const method of ['POST', 'put', 'PATCH', 'DELETE']) await expect(send({ method }), method).rejects.toMatchObject({ code: 'method' });
+    expect(authorized.requests).toBe(served);
+  });
+});

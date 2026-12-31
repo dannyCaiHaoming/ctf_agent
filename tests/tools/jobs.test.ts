@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { JOB_OUTPUT_LIMIT, JOB_PAGE_BYTES, JobManager, JobRefused, ToolContainers, type JobBinding } from '../../apps/launcher/src/job-tools.js';
+import { BRANCH_JOB_LIMIT, CHALLENGE_JOB_LIMIT, JOB_OUTPUT_LIMIT, JOB_PAGE_BYTES, JobManager, JobRefused, peakOverlap, ToolContainers, type JobBinding, type JobOperation, type ProbeRunStats } from '../../apps/launcher/src/job-tools.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
 
 
@@ -374,6 +374,50 @@ describe('G-V5 managed jobs', () => {
     }
   });
 
+  // 分支在途 job 合計最多 6 個（每題上限 8 留 2 個給 lead／verifier），被拒的呼叫不啟動也不佔名額。
+  it('keeps 2 of the 8 challenge job slots away from branch sessions', async () => {
+    const manager = new JobManager({ jobsRoot });
+    const running: Array<{ b: JobBinding; job: string }> = [];
+    const start = async (b: JobBinding) => {
+      const started = await manager.run(b, { argv: ['sleep', '30'], wait_ms: 0 });
+      running.push({ b, job: started.job });
+    };
+    const as = (session: string, role: 'solver' | 'branch' | 'verifier') => ({ ...binding(session, 'cap-z'), role });
+    const sleep = { argv: ['sleep', '30'], wait_ms: 0 };
+    try {
+      for (let i = 0; i < BRANCH_JOB_LIMIT; i++) await start(as(`branch-${Math.floor(i / 2)}`, 'branch'));
+      await expect(manager.run(as('branch-9', 'branch'), sleep)).rejects.toMatchObject({ code: 'branch job limit' });
+      // lead 沒有在途 job 時，verifier 仍開得滿自己的 2 個。
+      await start(as('verifier', 'verifier'));
+      await start(as('verifier', 'verifier'));
+      // 前提：lead 與 verifier 合計只有 2 個保留位，用滿後任何角色都受每題上限。
+      await expect(manager.run(as('solver', 'solver'), sleep)).rejects.toMatchObject({ code: 'challenge job limit' });
+      expect(manager.running()).toHaveLength(CHALLENGE_JOB_LIMIT);
+    } finally {
+      for (const { b, job } of running) await manager.cancel(b, job);
+    }
+  });
+
+  // 保留的 2 個名額由 lead 與 verifier 共用：分支占滿 6 個時，verifier 拿到的是 lead 剩下的。
+  it.each([[0, 2], [1, 1], [2, 0]])('with 6 branch jobs and %i lead jobs, the verifier can start %i', async (lead, verifier) => {
+    const manager = new JobManager({ jobsRoot });
+    const running: Array<{ b: JobBinding; job: string }> = [];
+    const sleep = { argv: ['sleep', '30'], wait_ms: 0 };
+    const as = (session: string, role: 'solver' | 'branch' | 'verifier') => ({ ...binding(session, 'cap-r'), role });
+    const start = async (b: JobBinding) => { running.push({ b, job: (await manager.run(b, sleep)).job }); };
+    try {
+      for (let i = 0; i < BRANCH_JOB_LIMIT; i++) await start(as(`branch-${Math.floor(i / 2)}`, 'branch'));
+      for (let i = 0; i < lead; i++) await start(as('solver', 'solver'));
+      for (let i = 0; i < verifier; i++) await start(as('verifier', 'verifier'));
+      // lead 沒占名額時 verifier 已達單會話上限，改由 lead 試第 9 個；否則 verifier 撞的是每題上限。
+      const next = lead === 0 ? as('solver', 'solver') : as('verifier', 'verifier');
+      await expect(manager.run(next, sleep)).rejects.toMatchObject({ code: 'challenge job limit' });
+      expect(manager.running()).toHaveLength(CHALLENGE_JOB_LIMIT);
+    } finally {
+      for (const { b, job } of running) await manager.cancel(b, job);
+    }
+  });
+
   // 9. 句柄隔離：另一會話或另一題讀取與取消均被拒，原會話仍可使用。
   it('refuses handles from another session or challenge', async () => {
     const manager = new JobManager({ jobsRoot });
@@ -410,7 +454,14 @@ describe('job.run probes', { timeout: 25_000 }, () => {
   beforeEach(jobTree);
   const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 
-  it('refuses invalid probes: both argv and probes, empty, too many, duplicate or blank names, bad argv, non-boolean parallel', async () => {
+  /** 收集落定前回報的實測統計；其他欄位與工具層傳入的相同。 */
+  const observing = () => {
+    const stats: ProbeRunStats[] = [];
+    const operation: JobOperation = { signal: new AbortController().signal, deadline: Date.now() + 60_000, onRegistered: () => {}, onProbesSettled: value => { stats.push(value); } };
+    return { stats, operation };
+  };
+
+  it('refuses invalid probes: both argv and probes, empty, too many, duplicate or blank names, bad argv, any parallel flag', async () => {
     const manager = new JobManager({ jobsRoot }), b = binding('probes-invalid');
     const ok = { name: 'a', argv: ['true'] };
     await expect(manager.run(b, { argv: ['true'], probes: [ok] })).rejects.toMatchObject({ code: 'probes' });
@@ -419,10 +470,10 @@ describe('job.run probes', { timeout: 25_000 }, () => {
     await expect(manager.run(b, { probes: [ok, ok] })).rejects.toMatchObject({ code: 'probes' });
     await expect(manager.run(b, { probes: [{ name: '   ', argv: ['true'] }] })).rejects.toMatchObject({ code: 'probes' });
     await expect(manager.run(b, { probes: [{ name: 'a', argv: [] }] })).rejects.toMatchObject({ code: 'argv' });
-    await expect(manager.run(b, { probes: [ok], parallel: 'yes' })).rejects.toMatchObject({ code: 'probes' });
+    for (const parallel of [true, false, 'yes']) await expect(manager.run(b, { probes: [ok], parallel })).rejects.toMatchObject({ code: 'probes' });
   });
 
-  it('runs probes sequentially in one job, writes host markers and returns per-probe summaries', async () => {
+  it('runs probes concurrently by default while keeping output in probe order, with host markers and per-probe summaries', async () => {
     const manager = new JobManager({ jobsRoot }), b = binding('probes-run');
     const started = await manager.run(b, { probes: [
       { name: 'a', argv: [process.execPath, '-e', "process.stdout.write('A');process.stderr.write('ea')"] },
@@ -442,11 +493,11 @@ describe('job.run probes', { timeout: 25_000 }, () => {
 
   it('runs probes in parallel (overlapping time), keeps output in probe order and respects the 4-way cap', async () => {
     const manager = new JobManager({ jobsRoot }), b = binding('probes-parallel');
-    const started = Date.now();
-    const started2 = await manager.run(b, { parallel: true, timeout_ms: 5_000, probes: [
+    const started = Date.now(), pair = observing();
+    const started2 = await manager.run(b, { timeout_ms: 5_000, probes: [
       { name: 'a', argv: [process.execPath, '-e', "setTimeout(() => process.stdout.write('A'), 500)"] },
       { name: 'b', argv: [process.execPath, '-e', "setTimeout(() => process.stdout.write('B'), 100)"] }
-    ] });
+    ] }, pair.operation);
     const terminal = await manager.waitSettled(b, started2.job) as any;
     const elapsed = Date.now() - started;
     expect(terminal.state).toBe('exited');
@@ -457,10 +508,17 @@ describe('job.run probes', { timeout: 25_000 }, () => {
     const out = (await readAll(manager, b, started2.job, 'stdout')).bytes.toString('utf8');
     expect(out).toBe('A\n=== probe a exit=0 ===\nB\n=== probe b exit=0 ===\n');
 
-    const many = await manager.run(binding('probes-parallel-cap'), { parallel: true, timeout_ms: 5_000,
-      probes: Array.from({ length: 6 }, (_, i) => ({ name: `p${i}`, argv: [process.execPath, '-e', 'setTimeout(() => {}, 400)'] })) });
+    expect(pair.stats).toEqual([{ job: started2.job, probes: 2, started: 2, failedToStart: 0, concurrencyCap: 2, maxConcurrent: 2, state: 'exited' }]);
+
+    const six = observing();
+    const many = await manager.run(binding('probes-parallel-cap'), { timeout_ms: 5_000,
+      probes: Array.from({ length: 6 }, (_, i) => ({ name: `p${i}`, argv: [process.execPath, '-e', 'setTimeout(() => {}, 400)'] })) }, six.operation);
     const manyTerminal = await manager.waitSettled(binding('probes-parallel-cap'), many.job) as any;
     expect(manyTerminal.probes).toHaveLength(6);
+    expect(six.stats).toHaveLength(1);
+    expect(six.stats[0]).toMatchObject({ probes: 6, started: 6, concurrencyCap: 4 });
+    expect(six.stats[0]!.maxConcurrent).toBeGreaterThanOrEqual(2);
+    expect(six.stats[0]!.maxConcurrent).toBeLessThanOrEqual(4);
   });
 
   it('single probe stream is raw output without host markers', async () => {
@@ -488,17 +546,17 @@ describe('job.run probes', { timeout: 25_000 }, () => {
 
   it('per-probe timeout does not stop the remaining probes; job state becomes timed_out', async () => {
     const manager = new JobManager({ jobsRoot }), b = binding('probes-timeout');
-    const started = await manager.run(b, { timeout_ms: 300, probes: [
-      { name: 'fast', argv: [process.execPath, '-e', "process.stdout.write('done')"] },
-      { name: 'slow', argv: [process.execPath, '-e', 'setInterval(() => {}, 1000)'] },
-      { name: 'after', argv: [process.execPath, '-e', "process.stdout.write('after')"] }
+    const hang = (name: string) => ({ name, argv: ['sleep', '30'] });
+    // 快的結束後由第四個逾時 probe 補位，四路全滿；最後一個只能等某個逾時後才被取出。
+    const started = await manager.run(b, { timeout_ms: 1_000, probes: [
+      { name: 'fast', argv: ['printf', 'done'] }, hang('slow'), hang('slow-2'), hang('slow-3'), hang('slow-4'), { name: 'after', argv: ['printf', 'after'] }
     ] });
     const terminal = await manager.waitSettled(b, started.job) as any;
     expect(terminal.state).toBe('timed_out');
-    expect(terminal.probes).toHaveLength(3);
+    expect(terminal.probes).toHaveLength(6);
     expect(terminal.probes[0]).toMatchObject({ name: 'fast', exitCode: 0, timedOut: false, stdoutBytes: 4, stdoutSha256: sha('done') });
-    expect(terminal.probes[1]).toMatchObject({ name: 'slow', timedOut: true });
-    expect(terminal.probes[2]).toMatchObject({ name: 'after', exitCode: 0, timedOut: false, stdoutBytes: 5, stdoutSha256: sha('after') });
+    for (const probe of terminal.probes.slice(1, 5)) expect(probe).toMatchObject({ timedOut: true });
+    expect(terminal.probes[5]).toMatchObject({ name: 'after', exitCode: 0, timedOut: false, stdoutBytes: 5, stdoutSha256: sha('after') });
   });
 
   const node = (script: string) => [process.execPath, '-e', script];
@@ -563,12 +621,74 @@ describe('job.run probes', { timeout: 25_000 }, () => {
   it('job exitCode and signal come from the last started probe in input order, whatever finishes first', async () => {
     const manager = new JobManager({ jobsRoot });
     const run = (session: string, probes: { name: string; argv: string[] }[], timeout_ms = 20_000) =>
-      settle(manager, binding(session), { parallel: true, timeout_ms, probes });
+      settle(manager, binding(session), { timeout_ms, probes });
     const sh = (name: string, script: string) => ({ name, argv: ['sh', '-c', script] });
     expect(await run('order-exit', [sh('a', 'sleep 0.3; exit 3'), sh('b', 'exit 5')])).toMatchObject({ exitCode: 5, signal: null });
     expect(await run('order-signal', [sh('a', 'sleep 0.3'), sh('b', 'kill -TERM $$')])).toMatchObject({ state: 'exited', exitCode: null, signal: 'SIGTERM' });
     expect(await run('order-timeout', [sh('a', 'true'), { name: 'b', argv: ['sleep', '30'] }], 500)).toMatchObject({ state: 'timed_out', exitCode: null, signal: 'SIGTERM' });
     expect(await run('order-missing', [sh('a', 'exit 2'), { name: 'b', argv: ['ctf-probe-no-such-program'] }])).toMatchObject({ state: 'failed_to_start', exitCode: 2, signal: null });
+  });
+
+  it('measures concurrency from real spawn-to-exit intervals: programs that cannot start never count', async () => {
+    const missing = (name: string) => ({ name, argv: ['ctf-probe-no-such-program'] });
+    for (const [label, manager] of [['host', new JobManager({ jobsRoot })], ['container', statefulDocker().manager]] as const) {
+      const run = async (session: string, probes: { name: string; argv: string[] }[]) => {
+        const pair = observing(), b = binding(`${label}-${session}`);
+        const started = await manager.run(b, { probes }, pair.operation);
+        await manager.waitSettled(b, started.job);
+        expect(pair.stats, label).toHaveLength(1);
+        return pair.stats[0]!;
+      };
+      expect(await run('none', [missing('a'), missing('b')]), label).toMatchObject({ started: 0, failedToStart: 2, maxConcurrent: 0, state: 'failed_to_start' });
+      expect(await run('one', [{ name: 'a', argv: ['sleep', '0.3'] }, missing('b')]), label).toMatchObject({ started: 1, failedToStart: 1, maxConcurrent: 1 });
+    }
+    expect(peakOverlap([])).toBe(0);
+    // 半開區間：一個結束的同一時刻另一個開始，不算重疊。
+    expect(peakOverlap([{ start: 0, end: 5 }, { start: 5, end: 9 }])).toBe(1);
+    expect(peakOverlap([{ start: 0, end: 5 }, { start: 1, end: 2 }, { start: 3, end: 4 }])).toBe(2);
+  });
+
+  it('reports probe statistics once for async and cancelled jobs, and a failing report never blocks the job', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-report-async'), pair = observing();
+    const started = await manager.run(b, { wait_ms: 0, probes: [{ name: 'a', argv: ['sleep', '30'] }, { name: 'b', argv: ['sleep', '30'] }] }, pair.operation);
+    expect(started.state).toBe('running');
+    expect(pair.stats).toEqual([]);
+    await manager.cancel(b, started.job);
+    expect(pair.stats).toEqual([expect.objectContaining({ job: started.job, state: 'cancelled', started: 2, maxConcurrent: 2 })]);
+
+    const throwing: JobOperation = { ...observing().operation, onProbesSettled: () => { throw new Error('trace unavailable'); } };
+    const other = binding('probes-report-throw');
+    const done = await manager.run(other, { probes: [{ name: 'a', argv: ['true'] }] }, throwing);
+    expect(await manager.waitSettled(other, done.job)).toMatchObject({ state: 'exited' });
+  });
+
+  /** 背景回傳後工具層的計時器與訊號轉發已清掉，只剩 job 自己知道 run 截止。 */
+  const due = (deadline: number) => {
+    const stats: ProbeRunStats[] = [];
+    const operation: JobOperation = { signal: new AbortController().signal, deadline, onRegistered: () => {}, onProbesSettled: value => { stats.push(value); } };
+    return { stats, operation };
+  };
+
+  it('a background probes job still ends at the operation deadline: running probes stop and queued ones never start', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-deadline'), { stats, operation } = due(Date.now() + 300);
+    const probes = Array.from({ length: 5 }, (_, i) => ({ name: `p${i}`, argv: ['sleep', '30'] }));
+    const started = await manager.run(b, { wait_ms: 0, timeout_ms: 60_000, probes }, operation);
+    try {
+      expect(started.state).toBe('running');
+      const terminal = await Promise.race([manager.waitSettled(b, started.job), delay(10_000).then(() => 'still running')]) as any;
+      expect(terminal).toMatchObject({ state: 'timed_out', reapIncomplete: false });
+      expect(terminal.probes.map((probe: { name: string }) => probe.name)).toEqual(['p0', 'p1', 'p2', 'p3']);
+      expect(stats).toEqual([expect.objectContaining({ state: 'timed_out', probes: 5, started: 4 })]);
+    } finally {
+      await manager.cancel(b, started.job);
+    }
+  });
+
+  it('an already expired operation deadline starts no probe', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-expired'), { stats, operation } = due(Date.now() - 1);
+    const started = await manager.run(b, { probes: [{ name: 'a', argv: ['true'] }, { name: 'b', argv: ['true'] }] }, operation);
+    expect(await manager.waitSettled(b, started.job)).toMatchObject({ state: 'timed_out', reapIncomplete: false, probes: [] });
+    expect(stats).toEqual([expect.objectContaining({ state: 'timed_out', started: 0, maxConcurrent: 0 })]);
   });
 
   it('beforeStart runs once after every check, before anything is created; refusals never call it', async () => {
@@ -667,5 +787,98 @@ exec /bin/sh -c "$(swap "$3")"
     expect(terminal.probes[0]).toMatchObject({ timedOut: true });
     expect(await waitGone(pidFrom(b, 'slow.pid'))).toBe(true);
     expect(readdirSync(state)).toEqual([]);
+  });
+});
+
+describe('per-session container cleanup', { timeout: 25_000 }, () => {
+  beforeEach(jobTree);
+
+  /** `run` 建立存活標記；`rm` 可設定失敗或變慢；`inspect` 依標記回答；`exec` 只回成功，收尾查詢一律回「無」。 */
+  function lifecycleDocker(prefix = 'ctf-life') {
+    const dir = mkdtempSync(join(root, 'docker-life-')), fake = join(dir, 'docker');
+    writeFileSync(fake, `#!/bin/sh
+d="${dir}"
+printf '%s\\n' "$*" >> "$d/calls"
+case "$1" in
+  run) while [ "$1" != --name ]; do shift; done; : > "$d/live-$2"; echo id ;;
+  rm)
+    shift 2
+    [ -f "$d/rm-slow" ] && sleep 1
+    if [ -f "$d/rm-fails" ]; then echo "Error response from daemon: removal failed" >&2; exit 1; fi
+    for n in "$@"; do rm -f "$d/live-$n"; done ;;
+  container) if [ -f "$d/live-$5" ]; then echo id; else echo "Error: No such container: $5" >&2; exit 1; fi ;;
+  exec) [ "$2" = -w ] || exit 1; printf ok ;;
+esac
+exit 0
+`, { mode: 0o755 });
+    const containers = new ToolContainers({ image: 'img', prefix, docker: fake });
+    return {
+      containers, manager: new JobManager({ jobsRoot, containers }),
+      calls: () => existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n') : [],
+      live: (session: string) => existsSync(join(dir, `live-${prefix}-${session}`)),
+      flag: (name: string) => writeFileSync(join(dir, name), ''), unflag: (name: string) => rmSync(join(dir, name))
+    };
+  }
+  const run = async (manager: JobManager, b: JobBinding) => {
+    const started = await manager.run(b, { probes: [{ name: 'a', argv: ['true'] }] });
+    await manager.waitSettled(b, started.job);
+    return started.job;
+  };
+
+  it('remove() takes only that session container; a failed removal is kept for removeAll to retry', async () => {
+    const t = lifecycleDocker();
+    await t.containers.container(binding('s1'));
+    await t.containers.container(binding('s2'));
+    await t.containers.remove('s1');
+    await t.containers.remove('never-started');
+    expect([t.live('s1'), t.live('s2')]).toEqual([false, true]);
+    await t.containers.container(binding('s3'));
+    t.flag('rm-fails');
+    await expect(t.containers.remove('s3')).rejects.toThrow('1 still present, 0 unknown');
+    t.unflag('rm-fails');
+    await t.containers.removeAll();
+    expect(t.calls().filter(c => c.startsWith('rm '))).toEqual(['rm -f ctf-life-s1', 'rm -f ctf-life-s3', 'rm -f ctf-life-s2 ctf-life-s3']);
+    expect([t.live('s2'), t.live('s3')]).toEqual([false, false]);
+  });
+
+  it('keeps short container names unchanged and disambiguates over-long ones that differ only at the end', async () => {
+    const t = lifecycleDocker(`ctf-${'p'.repeat(60)}`), long = `challenge-${'q'.repeat(50)}-branch-1-`;
+    const names = [await t.containers.container(binding(`${long}1`)), await t.containers.container(binding(`${long}2`)), await t.containers.container(binding('s1'))];
+    expect(names[0]!.length).toBeLessThanOrEqual(120);
+    expect(names[1]).not.toBe(names[0]);
+    expect(names[2]).toBe(`ctf-${'p'.repeat(60)}-s1`);
+  });
+
+  it('cleanupSession removes the container and frees the challenge job capacity, including unreaped records', async () => {
+    const t = lifecycleDocker();
+    const sessions = Array.from({ length: CHALLENGE_JOB_LIMIT }, (_, i) => `b${i}`);
+    for (const session of sessions) await run(t.manager, binding(session));
+    // 讓其中一筆記為未回收：容器移除後它的行程必然結束，可一併釋放。
+    const jobs = (t.manager as unknown as { jobs: Map<string, { sessionId: string; reapIncomplete: boolean }> }).jobs;
+    for (const job of jobs.values()) job.reapIncomplete = true;
+    await expect(run(t.manager, binding('one-more'))).rejects.toMatchObject({ code: 'challenge job limit' });
+    for (const session of sessions) await expect(t.manager.cleanupSession(session)).resolves.toBe('done');
+    expect(sessions.map(t.live)).toEqual(sessions.map(() => false));
+    await expect(run(t.manager, binding('one-more'))).resolves.toEqual(expect.any(String));
+  });
+
+  it('never releases unreaped records when the container could not be removed', async () => {
+    const t = lifecycleDocker(), b = binding('stuck');
+    await run(t.manager, b);
+    const jobs = (t.manager as unknown as { jobs: Map<string, { reapIncomplete: boolean }> }).jobs;
+    for (const job of jobs.values()) job.reapIncomplete = true;
+    t.flag('rm-fails');
+    await expect(t.manager.cleanupSession('stuck')).rejects.toThrow('tool containers not removed');
+    expect(jobs.size).toBe(1);
+  });
+
+  it('a slow removal is bounded: cleanupSession reports pending and finishes in the background', async () => {
+    const t = lifecycleDocker(), b = binding('slow');
+    await run(t.manager, b);
+    t.flag('rm-slow');
+    const at = Date.now();
+    await expect(t.manager.cleanupSession('slow', 100)).resolves.toBe('pending');
+    expect(Date.now() - at).toBeLessThan(900);
+    await waitUntil(() => !t.live('slow'));
   });
 });

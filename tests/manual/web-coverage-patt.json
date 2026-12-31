@@ -1,0 +1,705 @@
+{
+  "schema": 1,
+  "description": "Web 題型能力覆蓋矩陣（開發資產，不進 product/）。分母為 PayloadsAllTheThings 的 59 個類別目錄（2026-12-29 版本）；評分：knowledge 0 未提及／1 僅提及／2 可操作（偵測方法＋利用或驗證步驟）；tool 1 映像與宿主工具足以手動測試／0 缺專用工具；routing 1 有指紋會在證據出現時載入對應段落。題目加權沿用 portswigger 矩陣的匿名提示映射。",
+  "sources": {
+    "payloadsallthethings": "https://github.com/swisskyrepo/PayloadsAllTheThings 根目錄類別（2026-12-30 取得，59 個，排除 _template 與 _LEARNING 目錄）"
+  },
+  "scoredAt": "2026-12-31",
+  "topics": [
+    {
+      "id": "api-key-leaks",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "recon-investigation/references/clue-map.md",
+        "web-exploitation/references/build-config-and-supply-chain.md"
+      ],
+      "note": "已於 clue-map.md 補齊外洩金鑰／設定範圍核驗與憑證紀律；不配寬泛自動路由"
+    },
+    {
+      "id": "account-takeover",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "auth-account-takeover"
+      ],
+      "files": [
+        "web-exploitation/references/auth-and-account-flows.md"
+      ],
+      "note": "已補齊帳號復原、密碼重設、MFA 與會話生命週期檢驗步驟及路由規則"
+    },
+    {
+      "id": "brute-force-rate-limit",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 0,
+      "routing": [
+        "auth-account-takeover"
+      ],
+      "files": [
+        "web-exploitation/references/auth-and-account-flows.md"
+      ],
+      "note": "已補齊速率限制判別、鎖定維度觀測與工具邊界紀律及路由規則；仍無爆破／字典工具（tool: 0）"
+    },
+    {
+      "id": "business-logic-errors",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "business-logic-workflow"
+      ],
+      "files": [
+        "web-exploitation/references/business-logic-flaws.md",
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ],
+      "note": "已補齊狀態機、跨步 TOCTOU 與數值／配額不變量檢驗步驟及路由規則"
+    },
+    {
+      "id": "cors-misconfiguration",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/node-and-client-side.md"
+      ]
+    },
+    {
+      "id": "crlf-injection",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md"
+      ]
+    },
+    {
+      "id": "cve-exploits",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "php-cve",
+        "python-cve",
+        "proxy-infra-cve",
+        "java-jndi-jdbc-cve",
+        "next-rsc-flight"
+      ],
+      "files": [
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md"
+      ]
+    },
+    {
+      "id": "clickjacking",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "client-side-path-traversal",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "command-injection",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/injection-sql-nosql-cmd.md"
+      ]
+    },
+    {
+      "id": "csrf",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "dns-rebinding",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/ssrf-and-http-parsing.md"
+      ]
+    },
+    {
+      "id": "dom-clobbering",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/node-and-client-side.md"
+      ],
+      "note": "僅原則，無 payload"
+    },
+    {
+      "id": "denial-of-service",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "dependency-confusion",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "directory-traversal",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/file-upload-and-path.md"
+      ]
+    },
+    {
+      "id": "encoding-transformations",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "http-parser-differential"
+      ],
+      "files": [
+        "web-session-diagnosis/references/input-to-observable-effect.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md"
+      ]
+    },
+    {
+      "id": "external-variable-modification",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "file-inclusion",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/file-upload-and-path.md"
+      ]
+    },
+    {
+      "id": "graphql-injection",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "protocol-surfaces"
+      ],
+      "files": [
+        "web-exploitation/references/protocol-surfaces.md"
+      ]
+    },
+    {
+      "id": "http-parameter-pollution",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ]
+    },
+    {
+      "id": "headless-browser",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/node-and-client-side.md"
+      ]
+    },
+    {
+      "id": "hidden-parameters",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 0,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "insecure-deserialization",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 0,
+      "routing": [
+        "java-filtered-deser-chains",
+        "php-unserialize",
+        "java-jndi-jdbc-cve"
+      ],
+      "files": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md"
+      ]
+    },
+    {
+      "id": "idor",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ]
+    },
+    {
+      "id": "insecure-management-interface",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-cve-playbook/references/cve-java-jvm.md"
+      ]
+    },
+    {
+      "id": "insecure-randomness",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": [],
+      "note": "僅密碼學 Skill 一般提及，無 Web 憑證預測段落"
+    },
+    {
+      "id": "insecure-source-code-management",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "recon-investigation/references/clue-map.md"
+      ]
+    },
+    {
+      "id": "jwt",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "auth-jwt-oauth"
+      ],
+      "files": [
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ]
+    },
+    {
+      "id": "ldap-injection",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/deserialization-and-chains.md"
+      ]
+    },
+    {
+      "id": "latex-injection",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "mass-assignment",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ]
+    },
+    {
+      "id": "nosql-injection",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "sql-nosql-injection"
+      ],
+      "files": [
+        "web-exploitation/references/injection-sql-nosql-cmd.md"
+      ]
+    },
+    {
+      "id": "oauth-misconfiguration",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "auth-jwt-oauth"
+      ],
+      "files": [
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ]
+    },
+    {
+      "id": "orm-leak",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "open-redirect",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ]
+    },
+    {
+      "id": "prompt-injection",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "prototype-pollution",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "node-client-side"
+      ],
+      "files": [
+        "web-exploitation/references/node-and-client-side.md"
+      ]
+    },
+    {
+      "id": "race-condition",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 0,
+      "routing": [
+        "race-condition-exploit"
+      ],
+      "files": [
+        "web-exploitation/references/race-condition.md",
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ],
+      "note": "對帳第一輪成品：主段落 race-condition.md、auth-jwt-and-access.md 為輔；仍缺 HTTP/2 單封包工具（tool: 0）"
+    },
+    {
+      "id": "regular-expression",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/injection-sql-nosql-cmd.md"
+      ]
+    },
+    {
+      "id": "request-smuggling",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "ssrf-http-parsing"
+      ],
+      "files": [
+        "web-exploitation/references/ssrf-and-http-parsing.md"
+      ]
+    },
+    {
+      "id": "reverse-proxy-misconfigurations",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-cve-playbook/references/cve-http-proxy-auth.md"
+      ]
+    },
+    {
+      "id": "saml-injection",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "auth-jwt-oauth"
+      ],
+      "files": [
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ]
+    },
+    {
+      "id": "sqli",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "sql-nosql-injection"
+      ],
+      "files": [
+        "web-exploitation/references/injection-sql-nosql-cmd.md"
+      ]
+    },
+    {
+      "id": "ssi-injection",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "ssrf",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "ssrf-http-parsing"
+      ],
+      "files": [
+        "web-exploitation/references/ssrf-and-http-parsing.md"
+      ]
+    },
+    {
+      "id": "ssti",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "template-expression"
+      ],
+      "files": [
+        "web-exploitation/references/template-and-expression.md"
+      ]
+    },
+    {
+      "id": "tabnabbing",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "type-juggling",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "upload-insecure-files",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "classpath-write-exec",
+        "write-exec-user-input"
+      ],
+      "files": [
+        "web-exploitation/references/file-upload-and-path.md"
+      ]
+    },
+    {
+      "id": "virtual-hosts",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "web-cache-deception",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/ssrf-and-http-parsing.md"
+      ]
+    },
+    {
+      "id": "websockets",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "protocol-surfaces"
+      ],
+      "files": [
+        "web-exploitation/references/protocol-surfaces.md"
+      ]
+    },
+    {
+      "id": "xpath-injection",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "xs-leak",
+      "source": "payloadsallthethings",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": [],
+      "files": []
+    },
+    {
+      "id": "xslt-injection",
+      "source": "payloadsallthethings",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/xxe-and-xml-parsers.md"
+      ]
+    },
+    {
+      "id": "xss",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/node-and-client-side.md"
+      ],
+      "note": "無 XSS 指紋的路由規則"
+    },
+    {
+      "id": "xxe",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "xxe-xml"
+      ],
+      "files": [
+        "web-exploitation/references/xxe-and-xml-parsers.md"
+      ]
+    },
+    {
+      "id": "zip-slip",
+      "source": "payloadsallthethings",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/file-upload-and-path.md"
+      ]
+    }
+  ],
+  "challengeHints": {
+    "c01": [
+      "command-injection",
+      "directory-traversal"
+    ],
+    "c02": [
+      "ssti"
+    ],
+    "c03": [
+      "nosql-injection",
+      "ssrf"
+    ],
+    "c04": [
+      "insecure-deserialization"
+    ],
+    "c05": [
+      "insecure-deserialization"
+    ],
+    "c06": [
+      "insecure-deserialization"
+    ],
+    "c07": [
+      "insecure-deserialization"
+    ],
+    "c08": [
+      "race-condition"
+    ],
+    "c09": [
+      "ssti",
+      "upload-insecure-files"
+    ],
+    "c10": [
+      "ssrf",
+      "ssti"
+    ],
+    "c11": [
+      "insecure-deserialization"
+    ],
+    "c12": [
+      "insecure-deserialization"
+    ],
+    "c13": [
+      "insecure-deserialization"
+    ],
+    "c14": [
+      "race-condition",
+      "ssti"
+    ],
+    "c15": [
+      "account-takeover"
+    ],
+    "c16": [
+      "insecure-deserialization"
+    ],
+    "c17": [],
+    "c18": [],
+    "c19": [
+      "business-logic-errors"
+    ],
+    "c20": [
+      "race-condition"
+    ],
+    "c21": [
+      "prototype-pollution"
+    ],
+    "c22": [
+      "account-takeover",
+      "brute-force-rate-limit"
+    ],
+    "c23": [],
+    "c24": [
+      "idor"
+    ],
+    "c25": []
+  }
+}

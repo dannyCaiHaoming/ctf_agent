@@ -5,7 +5,7 @@ description: 需要在題目材料或授權觀察中區分互相競爭的解釋�
 
 # Recon 調查方法
 
-Version: 9
+Version: 10
 
 適用：服務、附件、協議或數學結構的基線問題需要證據，或實驗一直改變輸出卻沒解決同一個不確定性。不是掃描流程，不授予工具、範圍或預算。
 
@@ -15,9 +15,11 @@ Version: 9
 
 | 症狀 | 參考檔 |
 | --- | --- |
-| 版本標頭、`.git`、前端 JS、403/404 差異、登入或壓縮包 | [線索對照地圖](references/clue-map.md) |
+| 版本標頭、`.git`、前端 JS、403/404 差異、登入或壓縮包；錯誤頁／除錯端點、備份與 source map、外洩設定／金鑰 | [線索對照地圖](references/clue-map.md) |
 | 多個解釋並存；要寫否定或「已排除」；前提未驗證 | [判別實驗與負面主張](references/discriminating-experiments-and-negative-claims.md) |
 | 配額偏緊；渠道被拒或歸零；callback 零命中；想以無渠道停止 | [配額與渠道策略](references/quota-and-channel-strategy.md) |
+
+認證流程（密碼重設、MFA、會話生命週期、速率限制）的可操作檢驗屬 web-exploitation 的 auth-and-account-flows.md；本 skill 只負責從線索定位與判別，不重複其步驟。
 
 ## 共用守則
 

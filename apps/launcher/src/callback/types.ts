@@ -174,6 +174,11 @@ export interface CallbackBackend {
   closeChannel(token: string): Promise<CallbackChannelStat>;
   /** `channelStats` is keyed by backend token and taken once every channel is marked closed, so requests cut off by the close are counted. */
   closeAll(): Promise<{ cleanupUnknown: boolean; channelStats?: Record<string, CallbackChannelStat> }>;
+  /**
+   * Optional synchronous counter peek for backends that know their counters without I/O (the local listener).
+   * Must perform no I/O and no network request; backends that do not implement it (remote OAST) are never asked.
+   */
+  peekChannelStat?(token: string): CallbackChannelStat | undefined;
 }
 
 export interface CallbackSnapshot {

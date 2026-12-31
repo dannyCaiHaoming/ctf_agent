@@ -1,0 +1,416 @@
+{
+  "schema": 1,
+  "description": "Web 題型能力覆蓋矩陣（開發資產，不進 product/）。分母來自外部分類，不用我們自己的 Skill 目錄。評分：knowledge 0 未提及／1 僅提及／2 可操作（偵測方法＋利用或驗證步驟）；tool 1 映像與宿主工具足以手動測試／0 缺專用工具；routing 1 有指紋會在證據出現時載入對應段落／0 模型需自行想到。",
+  "sources": {
+    "portswigger": "https://portswigger.net/web-security/all-topics（2026-12-30 取得索引列出 28 個主題；sql-injection、xss 為同站既有主題，一併列入，共 30 個）",
+    "extra": "insecure-deserialization 為 PortSwigger 既有主題，未出現在當次取得的索引頁，手動補列",
+    "challengeWeight": "external_labs/alibaba-ctf 的 web 題（25 道）中 solution/solve.sh 的 `## Hints` 段；本檔以匿名鍵記錄，不存題名"
+  },
+  "scoredAt": "2026-12-31",
+  "topics": [
+    {
+      "id": "authentication",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 0,
+      "routing": [
+        "auth-account-takeover"
+      ],
+      "files": [
+        "web-exploitation/references/auth-and-account-flows.md"
+      ],
+      "note": "已補齊密碼重設、MFA、會話管理、速率限制觀測與路由規則；仍無爆破／字典工具（tool: 0）"
+    },
+    {
+      "id": "path-traversal",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/file-upload-and-path.md"
+      ]
+    },
+    {
+      "id": "command-injection",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/injection-sql-nosql-cmd.md"
+      ]
+    },
+    {
+      "id": "business-logic",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "business-logic-workflow"
+      ],
+      "files": [
+        "web-exploitation/references/business-logic-flaws.md"
+      ],
+      "note": "已補齊狀態機、跨步 TOCTOU、數值／配額／折扣不變量檢驗與路由規則"
+    },
+    {
+      "id": "information-disclosure",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "recon-investigation/references/clue-map.md"
+      ],
+      "note": "已於 clue-map.md 補齊錯誤頁／除錯端點／版本控制／外洩設定與金鑰檢驗步驟；為防誤觸發不配寬泛自動路由"
+    },
+    {
+      "id": "access-control",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ]
+    },
+    {
+      "id": "file-upload",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "classpath-write-exec",
+        "write-exec-user-input"
+      ],
+      "files": [
+        "web-exploitation/references/file-upload-and-path.md"
+      ]
+    },
+    {
+      "id": "race-conditions",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 0,
+      "routing": [
+        "race-condition-exploit"
+      ],
+      "files": [
+        "web-exploitation/references/race-condition.md",
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ],
+      "note": "對帳第一輪成品：主段落 race-condition.md、auth-jwt-and-access.md 為輔；仍缺 HTTP/2 單封包工具（tool: 0）"
+    },
+    {
+      "id": "ssrf",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "ssrf-http-parsing"
+      ],
+      "files": [
+        "web-exploitation/references/ssrf-and-http-parsing.md"
+      ]
+    },
+    {
+      "id": "xxe",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "xxe-xml"
+      ],
+      "files": [
+        "web-exploitation/references/xxe-and-xml-parsers.md"
+      ]
+    },
+    {
+      "id": "nosql-injection",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "sql-nosql-injection"
+      ],
+      "files": [
+        "web-exploitation/references/injection-sql-nosql-cmd.md"
+      ]
+    },
+    {
+      "id": "sql-injection",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "sql-nosql-injection"
+      ],
+      "files": [
+        "web-exploitation/references/injection-sql-nosql-cmd.md"
+      ]
+    },
+    {
+      "id": "api-testing",
+      "source": "portswigger",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [
+        "protocol-surfaces"
+      ],
+      "note": "GraphQL／gRPC 有段落，通用 API 列舉方法無",
+      "files": [
+        "web-exploitation/references/protocol-surfaces.md"
+      ]
+    },
+    {
+      "id": "web-cache-deception",
+      "source": "portswigger",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "note": "與快取投毒同一段落提及判別，無專門步驟"
+    },
+    {
+      "id": "csrf",
+      "source": "portswigger",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": []
+    },
+    {
+      "id": "cors",
+      "source": "portswigger",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": []
+    },
+    {
+      "id": "clickjacking",
+      "source": "portswigger",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": []
+    },
+    {
+      "id": "xss",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [],
+      "files": [
+        "web-exploitation/references/node-and-client-side.md"
+      ],
+      "note": "有 XSS／CSP 段落，但沒有 XSS 指紋的路由規則"
+    },
+    {
+      "id": "dom-based",
+      "source": "portswigger",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": [],
+      "note": "XSS／CSP／DOM clobber／postMessage 段落存在，以 XSS 為主"
+    },
+    {
+      "id": "websockets",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "protocol-surfaces"
+      ],
+      "files": [
+        "web-exploitation/references/protocol-surfaces.md"
+      ]
+    },
+    {
+      "id": "mcp-server",
+      "source": "portswigger",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": []
+    },
+    {
+      "id": "web-llm",
+      "source": "portswigger",
+      "knowledge": 0,
+      "tool": 1,
+      "routing": []
+    },
+    {
+      "id": "graphql",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "protocol-surfaces"
+      ],
+      "files": [
+        "web-exploitation/references/protocol-surfaces.md"
+      ]
+    },
+    {
+      "id": "ssti",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "template-expression"
+      ],
+      "files": [
+        "web-exploitation/references/template-and-expression.md"
+      ]
+    },
+    {
+      "id": "web-cache-poisoning",
+      "source": "portswigger",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": []
+    },
+    {
+      "id": "host-header",
+      "source": "portswigger",
+      "knowledge": 1,
+      "tool": 1,
+      "routing": []
+    },
+    {
+      "id": "request-smuggling",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "ssrf-http-parsing"
+      ],
+      "files": [
+        "web-exploitation/references/ssrf-and-http-parsing.md"
+      ]
+    },
+    {
+      "id": "oauth",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "auth-jwt-oauth"
+      ],
+      "files": [
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ]
+    },
+    {
+      "id": "jwt",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "auth-jwt-oauth"
+      ],
+      "files": [
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ]
+    },
+    {
+      "id": "prototype-pollution",
+      "source": "portswigger",
+      "knowledge": 2,
+      "tool": 1,
+      "routing": [
+        "node-client-side"
+      ],
+      "files": [
+        "web-exploitation/references/node-and-client-side.md"
+      ]
+    },
+    {
+      "id": "insecure-deserialization",
+      "source": "extra",
+      "knowledge": 2,
+      "tool": 0,
+      "routing": [
+        "java-filtered-deser-chains",
+        "php-unserialize"
+      ],
+      "files": [
+        "web-exploitation/references/deserialization-and-chains.md"
+      ],
+      "note": "知識完整；映像無 ysoserial／phpggc 等產生器"
+    }
+  ],
+  "challengeHints": {
+    "c01": [
+      "command-injection",
+      "path-traversal"
+    ],
+    "c02": [
+      "ssti"
+    ],
+    "c03": [
+      "ssrf",
+      "nosql-injection"
+    ],
+    "c04": [
+      "insecure-deserialization"
+    ],
+    "c05": [
+      "insecure-deserialization"
+    ],
+    "c06": [
+      "insecure-deserialization"
+    ],
+    "c07": [
+      "insecure-deserialization"
+    ],
+    "c08": [
+      "race-conditions"
+    ],
+    "c09": [
+      "ssti",
+      "file-upload"
+    ],
+    "c10": [
+      "ssrf",
+      "ssti"
+    ],
+    "c11": [
+      "insecure-deserialization"
+    ],
+    "c12": [
+      "insecure-deserialization"
+    ],
+    "c13": [
+      "insecure-deserialization"
+    ],
+    "c14": [
+      "ssti",
+      "race-conditions"
+    ],
+    "c15": [
+      "authentication",
+      "information-disclosure"
+    ],
+    "c16": [
+      "insecure-deserialization"
+    ],
+    "c17": [],
+    "c18": [],
+    "c19": [
+      "business-logic"
+    ],
+    "c20": [
+      "race-conditions"
+    ],
+    "c21": [
+      "prototype-pollution"
+    ],
+    "c22": [
+      "authentication"
+    ],
+    "c23": [],
+    "c24": [
+      "access-control"
+    ],
+    "c25": []
+  }
+}

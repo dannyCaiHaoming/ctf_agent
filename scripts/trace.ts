@@ -221,10 +221,63 @@ export class RunView {
     return rows.length ? rows : NONE;
   }
 
+  /**
+   * 分支回報以訊息送給父會話，頂層 `branches` 列出分支會話 id。取父會話裡第一則列出該分支且確實送達的訊息，
+   * 訊息、送達紀錄與那次請求都要屬於同一父會話與題目；沒送出或沒送達就是 null（`ctf_solver_branch_run` 的工具結果
+   * 只表示已派發，不算收到回報）。
+   */
+  private branchReport(parent: unknown, child: string, challenge: unknown): { deliveredInRequest: number | null; delivered: unknown } {
+    const sent = this.of('message.sent', { session: parent, challenge }).filter(e => Array.isArray(e.branches) && e.branches.includes(child));
+    for (const delivery of sent.flatMap(e => this.of('message.delivered', { message: e.message }))) {
+      if (delivery.session !== undefined && delivery.session !== parent || delivery.challenge !== undefined && delivery.challenge !== challenge) continue;
+      const request = this.request(delivery.request as number);
+      if (request.session !== parent || request.challenge !== challenge) continue;
+      const messages = (request.payload.messages ?? request.payload.input) as unknown[];
+      return { deliveredInRequest: delivery.request as number, delivered: messages[delivery.messageIndex as number] };
+    }
+    return { deliveredInRequest: null, delivered: null };
+  }
+
+  /** 開場自動批次沒有工具呼叫：要有同一代號、父會話與題目、狀態為 `started` 的 `branch.auto`。 */
+  private isAutoBranch(dispatch: TraceEvent): boolean {
+    return this.of('branch.auto', { toolCallId: dispatch.toolCallId, status: 'started', session: dispatch.from, challenge: dispatch.challenge }).length > 0;
+  }
+
+  /** 手動分支要有開始與結束兩筆工具紀錄。供應商的工具呼叫代號可能跨會話重複，所以連父會話與題目一起篩選。 */
+  private assertBranchTool(dispatch: TraceEvent): void {
+    const id = String(dispatch.toolCallId), own = { toolCallId: id, session: dispatch.from, challenge: dispatch.challenge };
+    if (['tool.start', 'tool.end'].every(type => this.of(type, own).length)) return;
+    throw new Error(`${this.of(/^tool\.(start|end)$/, { toolCallId: id }).length ? '沒有完整的工具呼叫紀錄' : '沒有工具呼叫'} ${id}`);
+  }
+
+  /**
+   * 驗證交接的父端收件。代號跨會話可能重複，工具紀錄與送達都只認派出者（父會話與題目）的。驗證是同步的工具呼叫，
+   * 紀錄截斷時可能只有開始事件，所以兩端皆缺才拋錯，與手動分支要求兩端齊全不同。
+   */
+  private verifyTool(dispatch: TraceEvent): { deliveredInRequest: number | null; delivered: unknown } {
+    const id = String(dispatch.toolCallId), own = { toolCallId: id, session: dispatch.from, challenge: dispatch.challenge };
+    if (!this.of('tool.start', own).length && !this.of('tool.end', own).length) throw new Error(`沒有工具呼叫 ${id}`);
+    for (const delivery of this.of('tool.delivered', { toolCallId: id })) {
+      // 缺歸屬欄位的送達紀錄由它指向的請求判斷。
+      if (delivery.session !== undefined && delivery.session !== dispatch.from || delivery.challenge !== undefined && delivery.challenge !== dispatch.challenge) continue;
+      const request = this.request(delivery.request as number);
+      if (request.session !== dispatch.from || request.challenge !== dispatch.challenge) continue;
+      const messages = (request.payload.messages ?? request.payload.input) as unknown[] | undefined;
+      if (messages) return { deliveredInRequest: delivery.request as number, delivered: messages[delivery.messageIndex as number] };
+    }
+    return { deliveredInRequest: null, delivered: `模型沒有收到（${NONE}）` };
+  }
+
   handoffs() {
     const dispatches = this.of('handoff.dispatch');
     return dispatches.length ? dispatches.map(d => {
-      const back = this.find('handoff.return', { handoff: d.handoff }), parentGot = back ? this.tool(String(d.toolCallId)) : undefined, sent = this.of('message.sent', { session: d.to })[0], received = sent && this.reached(sent);
+      const back = this.find('handoff.return', { handoff: d.handoff, from: d.to, to: d.from, challenge: d.challenge });
+      const sent = this.of('message.sent', { session: d.to })[0], received = sent && this.reached(sent);
+      let parentGot: { deliveredInRequest: unknown; delivered: unknown } | undefined;
+      if (d.kind === 'branch') {
+        if (!this.isAutoBranch(d)) this.assertBranchTool(d);
+        parentGot = this.branchReport(d.from, String(d.to), d.challenge);
+      } else if (back) parentGot = this.verifyTool(d);
       return { from: d.from, to: d.to, dispatched: this.full(d)!.text, childReceivedInRequest: received ?? null, childRequests: this.of('model.request', { session: d.to }).map(e => e.request),
         status: back?.status ?? '沒有返回紀錄', error: back?.error ?? null, childFinalText: back?.childText ?? null, childTextTruncated: back?.childTextTruncated ?? null, returned: back?.returned ?? null, parentReceivedInRequest: parentGot?.deliveredInRequest ?? null, parentReceived: parentGot?.delivered ?? null };
     }) : NONE;
@@ -273,6 +326,29 @@ export class RunView {
         case 'compaction.aftermath': return `  壓縮後首批工具${cycleTag(e)}：${String(e.actionCategory)}（${(e.firstTools as string[]).join('、')}），context ${String(e.observedTokens)}，跨壓縮重複 ${String(e.crossedCompactionDuplicates ?? '未知')}`;
         case 'handoff.dispatch': return `  交接 ${String(e.from)} → ${String(e.to)}`;
         case 'handoff.return': return `  交回 ${String(e.from)} → ${String(e.to)}：${String(e.status)}`;
+        // 分支與 probes 只列結構化摘要：不含分支自述與命令參數。
+        case 'branch.auto': return `  自動分支 ${String(e.status)}${e.reason ? `（${String(e.reason)}）` : ''}，請求 ${String(e.requested)} 路`;
+        case 'branch.batch': {
+          // 紀錄欄位不全時省略該欄，只計得出狀態的分支。
+          const statuses = new Map<string, number>();
+          for (const item of Array.isArray(e.outcomes) ? e.outcomes : []) {
+            const status = (item as { status?: unknown } | null)?.status;
+            if (typeof status === 'string' && status) statuses.set(status, (statuses.get(status) ?? 0) + 1);
+          }
+          const counts = [...statuses].map(([status, count]) => `${status} ${count}`).join('、');
+          const details = [
+            typeof e.requested === 'number' ? `請求 ${e.requested}` : '',
+            typeof e.maxConcurrent === 'number' ? `峰值 ${e.maxConcurrent}` : '',
+            typeof e.httpMode === 'string' && e.httpMode ? `模式 ${e.httpMode}` : ''
+          ].filter(Boolean).join('、');
+          const batch = e.batch !== undefined && e.batch !== null ? ` #${String(e.batch)}` : '';
+          const trigger = typeof e.trigger === 'string' && e.trigger ? `（${e.trigger}）` : '';
+          return `  分支批次${batch}${trigger}${details ? `：${details}` : ''}${counts ? `（${counts}）` : ''}`;
+        }
+        case 'branch.cleanup_error': return `  分支回收錯誤 ${String(e.session)}（批次 #${String(e.batch)}）：${short(r.error, 80)}`;
+        // 舊紀錄沒有 concurrencyCap。
+        case 'job.probes': return `  probes 准入 ${String(e.toolCallId)}：${String(e.probes)} 個${e.concurrencyCap !== undefined ? `，並發上限 ${String(e.concurrencyCap)}` : ''}`;
+        case 'job.probes.settled': return `  probes 落定 ${String(e.job)}：${String(e.state)}，${String(e.started)}/${String(e.probes)} 啟動${Number(e.failedToStart) > 0 ? `（失敗 ${String(e.failedToStart)}）` : ''}，實測峰值 ${String(e.maxConcurrent)}${e.concurrencyCap !== undefined ? `/${String(e.concurrencyCap)}` : ''}`;
         case 'run.stop': return `停止：${String(e.reason)}`;
         case 'challenge.end': return `題目 ${String(e.challenge)}：${String(e.outcome)}（${String(e.endReason)}）`;
         case 'run.end': return `run 結束：${String(e.status)}（${String(e.stopReason)}）`;

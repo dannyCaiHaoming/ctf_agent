@@ -1,19 +1,68 @@
-/** 整個 run 共用的硬上限：模型呼叫、可觀測 token、工具 job 與對目標的 HTTP hop。只做計數與准入，不含策略。 */
+/**
+ * 整個 run 共用的上限。模型呼叫、工具 job 與對目標的 HTTP hop 是准入硬上限；可觀測 token 是軟上限：准入只預留輸出上限，
+ * input（不含快取讀寫）結算時才計入，超限後拒絕後續准入，超額上界是當時在途請求的未快取 input 總和（供應商沒回報用量時
+ * `tokens` 只是下界，實際超額可能更高）。只做計數與准入，不含策略。
+ * 分支沒有子配額（`BranchBudget` 只看自己的時間與回報狀態），所有准入都委派給 `RunBudget` 記帳。
+ */
 import type { Budget as Limits } from './profile.js';
 
 export interface TokenUsage { input: number; output: number; reasoning?: number; cacheRead: number; cacheWrite: number }
 
+export type BudgetLimit = 'maxSteps' | 'maxObservableTokens' | 'maxToolJobs';
+
 export class BudgetExceeded extends Error {
-  constructor(readonly limit: 'maxSteps' | 'maxObservableTokens' | 'maxToolJobs') { super(`budget_exceeded ${limit}`); }
+  constructor(readonly limit: BudgetLimit) { super(`budget_exceeded ${limit}`); }
 }
 
-/** 同時在途的目標請求：每題總數；分段寫入（刻意拖長的連線）另有每題與整個 run 的上限。 */
-const HTTP_IN_FLIGHT = { challenge: 8, pacedChallenge: 1, pacedRun: 2 };
+/** 分支已過收尾時間，只拒絕新的 job（回報與模型呼叫照常）；不是 run 的停止原因，所以刻意不繼承 `BudgetExceeded`。 */
+export class BranchBudgetExceeded extends Error {
+  constructor(readonly limit: 'deadline') { super(`branch_budget_exceeded ${limit}`); }
+}
+
+/** 分支回報登記後拒絕新的模型與工具准入。訊息避開 Pi 判為暫時性錯誤的字樣（`timeout`、`terminated` 等）。 */
+export class BranchClosed extends Error { constructor() { super('branch_closed'); } }
+
+export interface BudgetRemaining { modelCalls: number; tokens: number; jobs: number; seconds: number; httpHops: number }
+export interface BudgetSnapshot { modelCalls: number; observableTokens: number; observableTokensIsLowerBound: boolean; usageUnavailable: number; jobs: number; httpHops: number }
+
+/** 會話、工具與模型出口看到的預算介面；`RunBudget` 與 `BranchBudget` 都實作它。 */
+export interface BudgetPort {
+  readonly limits: Limits;
+  readonly deadline: number;
+  /** 只有分支有：工具 job 的執行時限夾到這裡，之後只剩回報。 */
+  readonly softDeadline?: number;
+  remaining(): BudgetRemaining;
+  admitModelCall(wanted: number): number;
+  settleModelCall(cap: number, usage: TokenUsage | undefined): void;
+  checkJobAvailable(): void;
+  admitJob(): void;
+  admitHop(origin: string): string | (() => void);
+  /** `branch` 只由分支預算傳入：分支在途的目標請求另有上限。 */
+  admitHttp(challenge: string, paced: boolean, branch?: boolean): string | (() => void);
+  verifyReserveSeconds(): number;
+  verifyTimeRefusal(): { leftSeconds: number; requiredSeconds: number } | undefined;
+  runningLow(): boolean;
+  pastHalfway(): boolean;
+  snapshot(): BudgetSnapshot;
+  /** 只有分支有「已回報、不再准入」的狀態。 */
+  assertOpen?(): void;
+}
+
+/** 分支批次最後保留給回報的時間：批次時長兩成（5–20 秒），短批次不超過一半。 */
+export function branchReportReserveMs(batchMs: number): number {
+  return Math.min(20_000, Math.max(5_000, Math.floor(batchMs * 0.2)), Math.floor(batchMs / 2));
+}
+
+/**
+ * 同時在途的目標請求：每題總數，其中分支最多占 `branch`（其餘留給 lead）；
+ * 分段寫入（刻意拖長的連線）另有每題與整個 run 的上限。
+ */
+const HTTP_IN_FLIGHT = { challenge: 8, branch: 6, pacedChallenge: 1, pacedRun: 2 };
 export const VERIFY_RESERVE_MIN_SECONDS = 60;
 export const VERIFY_RESERVE_RATIO = 0.05;
 export const VERIFY_RESERVE_MAX_RATIO = 0.25;
 
-export class RunBudget {
+export class RunBudget implements BudgetPort {
   modelCalls = 0;
   jobs = 0;
   hops = 0;
@@ -22,7 +71,7 @@ export class RunBudget {
   /** 供應商沒回報用量的次數；大於 0 時 `tokens` 只是下界。 */
   usageUnavailable = 0;
   #reserved = 0;
-  readonly #httpInFlight = new Set<{ challenge: string; paced: boolean }>();
+  readonly #httpInFlight = new Set<{ challenge: string; paced: boolean; branch: boolean }>();
   readonly #buckets = new Map<string, { tokens: number; at: number }>();
 
   constructor(readonly limits: Limits, readonly deadline: number, private readonly now: () => number = Date.now) {}
@@ -44,8 +93,12 @@ export class RunBudget {
     else this.usageUnavailable++;
   }
 
-  admitJob(): void {
+  checkJobAvailable(): void {
     if (this.jobs >= this.limits.maxToolJobs) throw new BudgetExceeded('maxToolJobs');
+  }
+
+  admitJob(): void {
+    this.checkJobAvailable();
     this.jobs++;
   }
 
@@ -63,19 +116,21 @@ export class RunBudget {
   }
 
   /** 佔用一個在途名額；回傳拒絕代碼，或釋放名額的函式。 */
-  admitHttp(challenge: string, paced: boolean): string | (() => void) {
+  admitHttp(challenge: string, paced: boolean, branch = false): string | (() => void) {
     const active = [...this.#httpInFlight], own = active.filter(r => r.challenge === challenge);
     if (own.length >= HTTP_IN_FLIGHT.challenge) return 'http limit';
+    if (branch && own.filter(r => r.branch).length >= HTTP_IN_FLIGHT.branch) return 'branch http limit';
     if (paced && (own.filter(r => r.paced).length >= HTTP_IN_FLIGHT.pacedChallenge || active.filter(r => r.paced).length >= HTTP_IN_FLIGHT.pacedRun)) return 'http body pacing concurrency';
-    const slot = { challenge, paced };
+    const slot = { challenge, paced, branch };
     this.#httpInFlight.add(slot);
     return () => { this.#httpInFlight.delete(slot); };
   }
 
-  remaining() {
+  remaining(): BudgetRemaining {
     return {
       modelCalls: Math.max(0, this.limits.maxSteps - this.modelCalls), tokens: Math.max(0, this.limits.maxObservableTokens - this.tokens),
-      jobs: Math.max(0, this.limits.maxToolJobs - this.jobs), seconds: Math.max(0, Math.round((this.deadline - this.now()) / 1000))
+      jobs: Math.max(0, this.limits.maxToolJobs - this.jobs), seconds: Math.max(0, Math.round((this.deadline - this.now()) / 1000)),
+      httpHops: Math.max(0, this.limits.maxHttpHops - this.hops)
     };
   }
 
@@ -105,7 +160,91 @@ export class RunBudget {
     return this.now() >= this.deadline - this.limits.wallClockMs * 0.5 || this.modelCalls >= this.limits.maxSteps * 0.5;
   }
 
-  snapshot() {
+  snapshot(): BudgetSnapshot {
+    return {
+      modelCalls: this.modelCalls, observableTokens: this.tokens, observableTokensIsLowerBound: this.usageUnavailable > 0,
+      usageUnavailable: this.usageUnavailable, jobs: this.jobs, httpHops: this.hops
+    };
+  }
+}
+
+/**
+ * 一個分支的預算視角：只限時間（`deadline` 硬截止、`softDeadline` 之後不開新 job），沒有自己的呼叫、token、job 或 hop 配額；
+ * 准入一律委派給 `RunBudget` 記帳（模型呼叫／token 超過共用上限會拋 `BudgetExceeded` 停止 run；job／hop 上限由工具層拒單），這裡只累計本分支用量。
+ * 回報登記後 `close()` 拒絕一切准入。
+ */
+export class BranchBudget implements BudgetPort {
+  modelCalls = 0;
+  jobs = 0;
+  hops = 0;
+  tokens = 0;
+  usageUnavailable = 0;
+  readonly limits: Limits;
+  #closed = false;
+
+  constructor(private readonly parent: RunBudget, readonly deadline: number, readonly softDeadline: number, private readonly now: () => number = Date.now) {
+    this.limits = parent.limits;
+  }
+
+  get closed(): boolean { return this.#closed; }
+  close(): void { this.#closed = true; }
+  assertOpen(): void { if (this.#closed) throw new BranchClosed(); }
+
+  /** 收尾提醒門檻：只看時間。 */
+  atSoftLimit(): boolean { return this.now() >= this.softDeadline; }
+
+  admitModelCall(wanted: number): number {
+    this.assertOpen();
+    const cap = this.parent.admitModelCall(wanted);
+    this.modelCalls++;
+    return cap;
+  }
+
+  settleModelCall(cap: number, usage: TokenUsage | undefined): void {
+    this.parent.settleModelCall(cap, usage);
+    if (usage) this.tokens += usage.input + usage.output;
+    else this.usageUnavailable++;
+  }
+
+  checkJobAvailable(): void {
+    this.assertOpen();
+    // 最後這段時間只回報：已啟動的 job 時限本來就夾到這裡。
+    if (this.now() >= this.softDeadline) throw new BranchBudgetExceeded('deadline');
+    this.parent.checkJobAvailable();
+  }
+
+  admitJob(): void {
+    this.checkJobAvailable();
+    this.parent.admitJob();
+    this.jobs++;
+  }
+
+  /** 拒絕以代碼回傳（HTTP adapter 會把例外記成網路錯誤）。 */
+  admitHop(origin: string): string | (() => void) {
+    if (this.#closed) return 'branch_closed';
+    const undo = this.parent.admitHop(origin);
+    if (typeof undo === 'string') return undo;
+    this.hops++;
+    return () => { undo(); this.hops--; };
+  }
+
+  admitHttp(challenge: string, paced: boolean): string | (() => void) {
+    return this.#closed ? 'branch_closed' : this.parent.admitHttp(challenge, paced, true);
+  }
+
+  /** 共用剩餘量；秒數另以本分支硬截止為上限。 */
+  remaining(): BudgetRemaining {
+    const shared = this.parent.remaining();
+    return { ...shared, seconds: Math.max(0, Math.min(shared.seconds, Math.round((this.deadline - this.now()) / 1000))) };
+  }
+
+  verifyReserveSeconds(): number { return this.parent.verifyReserveSeconds(); }
+  verifyTimeRefusal() { return this.parent.verifyTimeRefusal(); }
+  runningLow(): boolean { return this.parent.runningLow(); }
+  pastHalfway(): boolean { return this.parent.pastHalfway(); }
+
+  /** 本分支自己的用量。 */
+  snapshot(): BudgetSnapshot {
     return {
       modelCalls: this.modelCalls, observableTokens: this.tokens, observableTokensIsLowerBound: this.usageUnavailable > 0,
       usageUnavailable: this.usageUnavailable, jobs: this.jobs, httpHops: this.hops

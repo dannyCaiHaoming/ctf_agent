@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { Check } from 'typebox/value';
 import { expect, it } from 'vitest';
 import { parseLaunchArgs } from '../../apps/launcher/src/launch.js';
 import { loadLocalEnv } from '../../apps/launcher/src/local-env.js';
@@ -46,6 +47,51 @@ it('模型設定拒絕明文金鑰、未知角色與未宣告的模型', async (
   temp.register(() => { delete process.env.CONFIG_TEST_KEY; });
   await expect(loadPiConfig(file(pi({})))).resolves.toMatchObject({ model: 'x/m', secrets: ['config-test-key-0123456789'] });
   for (const value of [pi({}, { apiKey: 'plain-text-key-0123456789' }), pi({ agents: { coordinator: { model: 'x/m' } } }), pi({ model: 'x/other' })]) await expect(loadPiConfig(file(value))).rejects.toThrow();
+});
+
+it('分支與並發欄位：省略時不啟用也不設上限；超出範圍、未知模式與關閉分支時設 shared 都拒絕', async () => {
+  const base = read('release-profile.example.json');
+  const load = async (extra: object) => (await loadReleaseProfile(file({ ...base, budget: { ...base.budget, ...extra } }))).budget;
+  const off = await load({});
+  // 自動啟動省略時為 true（不是省略即 false 的旗標），只在分支啟用時有效。
+  expect(off).toMatchObject({ solverMaxBranches: 0, solverBranchHttpMode: 'readonly', solverBranchAutoStart: true });
+  await expect(load({ solverMaxBranches: 2 })).resolves.toMatchObject({ solverBranchAutoStart: true });
+  await expect(load({ solverMaxBranches: 2, solverBranchAutoStart: false })).resolves.toMatchObject({ solverBranchAutoStart: false });
+  expect(off.maxConcurrentModelRequests).toBeUndefined();
+  await expect(load({ solverMaxBranches: 5, solverBranchHttpMode: 'shared', maxConcurrentModelRequests: 16 })).resolves.toMatchObject({ solverMaxBranches: 5, solverBranchHttpMode: 'shared', maxConcurrentModelRequests: 16 });
+  for (const [extra, pattern] of [
+    [{ solverMaxBranches: -1 }, /solverMaxBranches/], [{ solverMaxBranches: 6 }, /solverMaxBranches/], [{ solverMaxBranches: 1, solverBranchHttpMode: 'write' }, /solverBranchHttpMode/],
+    [{ solverBranchHttpMode: 'shared' }, /requires solverMaxBranches > 0/], [{ maxConcurrentModelRequests: 0 }, /maxConcurrentModelRequests/], [{ maxConcurrentModelRequests: 17 }, /maxConcurrentModelRequests/],
+    [{ solverBranchAutoStart: 'true' }, /invalid budget.solverBranchAutoStart/], [{ solverBranchAutoStart: null }, /invalid budget.solverBranchAutoStart/]
+  ] as const) await expect(load(extra), String(pattern)).rejects.toThrow(pattern);
+});
+
+it('選填欄位的顯式 null 一律拒絕；shared 必須配正數 solverMaxBranches，schema 與載入器一致', async () => {
+  const base = read('release-profile.example.json'), schema = read('release-profile.schema.json');
+  // 經 JSON 往返，`undefined` 欄位等同省略。
+  const profile = (extra: object) => JSON.parse(JSON.stringify({ ...base, budget: { ...base.budget, ...extra } })) as unknown;
+  for (const name of examples.filter(n => /^release-profile\..*example\.json$/.test(n))) expect(Check(schema, read(name)), name).toBe(true);
+  const { properties, required } = schema.properties.budget as { properties: Record<string, { type?: string }>; required: string[] };
+  const numeric = Object.entries(properties).filter(([key, field]) => (field.type === 'integer' || field.type === 'number') && !required.includes(key)).map(([key]) => key);
+  expect(numeric).toHaveLength(11);
+  for (const key of [...numeric, 'solverBranchHttpMode']) {
+    await expect(loadReleaseProfile(file(profile({ [key]: null }))), key).rejects.toThrow(`invalid budget.${key}`);
+    expect(Check(schema, profile({ [key]: null })), key).toBe(false);
+  }
+  for (const [extra, accepted] of [[{ solverMaxBranches: 0 }, false], [{ solverMaxBranches: undefined }, false], [{ solverMaxBranches: 1 }, true]] as const) {
+    const value = profile({ solverBranchHttpMode: 'shared', ...extra }), label = JSON.stringify(extra);
+    expect(Check(schema, value), label).toBe(accepted);
+    const loading = loadReleaseProfile(file(value));
+    if (accepted) await expect(loading, label).resolves.toMatchObject({ budget: { solverBranchHttpMode: 'shared' } });
+    else await expect(loading, label).rejects.toThrow('requires solverMaxBranches > 0');
+  }
+});
+
+it('模型設定接受 agents.branch 覆寫', async () => {
+  process.env.CONFIG_TEST_KEY = 'config-test-key-0123456789';
+  temp.register(() => { delete process.env.CONFIG_TEST_KEY; });
+  const provider = { api: 'openai-completions', baseUrl: 'http://127.0.0.1:9/v1', apiKey: '$CONFIG_TEST_KEY', models: { m: { contextWindow: 8000, maxTokens: 1000 } } };
+  await expect(loadPiConfig(file({ model: 'x/m', providers: { x: provider }, agents: { branch: { model: 'x/m' } } }))).resolves.toMatchObject({ agents: { branch: 'x/m' } });
 });
 
 it('命令列拒絕未知參數與缺少的值', () => {

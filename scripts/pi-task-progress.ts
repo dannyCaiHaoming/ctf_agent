@@ -1,6 +1,12 @@
 /**
  * 任務進度通知：只在 agent 執行期間每 5 分鐘透過 Pi 的 notify 顯示目前在做什么、大致目的與最近思路。
- * 只讀取 Pi 事件（公開文字、思考串流、工具名稱與參數、工具串流輸出）；不改模型上下文、工具或檔案。
+ * 只讀取 Pi 事件（公開文字、思考串流、工具名稱與參數、工具串流輸出）；不改模型上下文或檔案。
+ *
+ * 不可移除的長跑進度修正：求解器啟動指令常以 `2>&1 | tail -N` 收尾，tail 會把
+ * stderr 的 `[progress]` 全緩衝到結束才吐，Pi 的 tool_execution_update 在途中沒有資料，
+ * 5 分鐘通知就只能重複啟動時的目的；因此 tool_call hook 只對 bash 的
+ * run-one.mts／launch.ts 指令移除尾端 tail（Pi 的 bash 工具本身已會截尾），
+ * 讓 `[progress]` 持續串流到通知。其他指令不得套用，避免改變模型可見輸出。
  * TUI 顯示通知；T3 Code 的 pi provider 會把它顯示成 thread 內的 system notice。
  * 安裝：複製到 `~/.pi/agent/extensions/task-progress.ts`（Pi 會自動載入）。
  */
@@ -63,6 +69,17 @@ function contentText(message: unknown, kind: "text" | "thinking"): string {
     if (typeof value === "string" && value.trim()) parts.push(value);
   }
   return parts.join(" ");
+}
+
+/**
+ * 求解器長 run 的進度在 stderr；`| tail -N` 會緩衝到程序結束，移除它讓 tool_execution_update 持續有輸出。
+ * 只限 run-one.mts／launch.ts，其他指令保留原本的 tail 行為（例如 npm run check 仍只取尾端輸出）；
+ * 不要改成通用拆 tail，那會改變其他工具呼叫的模型可見輸出。
+ */
+function streamSolverProgressCommand(command: string): string | undefined {
+  if (!/\b(?:run-one\.mts|launch\.ts)\b/.test(command)) return undefined;
+  const stripped = command.replace(/\s*\|\s*tail\s+(?:-n\s*|-)?\d+\s*$/, "");
+  return stripped === command ? undefined : stripped;
 }
 
 /** 工具參數單行預覽：多行命令跳過純賦值行；超長時保留頭尾，讓開頭動作與結尾條件都可見。 */
@@ -318,6 +335,17 @@ export function installTaskProgress(pi: ExtensionAPI, options: TaskProgressOptio
   pi.on("turn_end", (_event, context) => {
     ctx = context;
     if (activeTools.size === 0) beginWaitingForModel();
+  });
+  pi.on("tool_call", event => {
+    if (event.toolName !== "bash") return;
+    const input = event.input as { command?: unknown };
+    if (typeof input.command !== "string") return;
+    const stripped = streamSolverProgressCommand(input.command);
+    if (!stripped) return;
+    input.command = stripped;
+    // tool_execution_start 在 tool_call 之前已記錄原始指令；同步換成實際執行的版本，通知才顯示真正跑的指令。
+    const tool = activeTools.get(event.toolCallId);
+    if (tool) tool.detail = toolDetail(stripped);
   });
   pi.on("tool_execution_start", (event, context) => {
     ctx = context;

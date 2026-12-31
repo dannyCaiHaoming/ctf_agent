@@ -9,7 +9,7 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { uuidv7, type AssistantMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, estimateTokens, type AgentSession, type AgentToolResult, type CompactionResult, type ExtensionContext, type ExtensionFactory, type SessionBeforeCompactEvent, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Check, Errors } from 'typebox/value';
-import { BudgetExceeded, type TokenUsage } from './budget.js';
+import { BudgetExceeded, type BudgetPort, type TokenUsage } from './budget.js';
 import { buildCtfCompactionPrompt, classifyCompactionAction, computeCompactionSettings, EMPTY_SNAPSHOT, validateCompactionResponse, type CompactionFailureReason, type CompactionFallbackReason, type CompactionHostSnapshot, type CompactionPrompt } from './compaction.js';
 import { createModelRuntime, reportedUsage, type ModelGateway } from './model-stream.js';
 import { parseModelRef } from './pi-config.js';
@@ -40,7 +40,9 @@ export interface AgentCompactionInjection {
 /** `onToolBatch` 可回報的本批觀察；缺欄代表沒有觀察到。 */
 export interface ToolBatchFacts { crossedCompactionDuplicates?: number }
 export interface AgentOptions {
-  gateway: ModelGateway; session: string; role: 'solver' | 'verifier'; challenge: string;
+  gateway: ModelGateway; session: string; role: 'solver' | 'branch' | 'verifier'; challenge: string;
+  /** 分支的預算視角：模型准入與工具時限都看它；省略時用整個 run 的共用預算。 */
+  budget?: BudgetPort;
   /** 會話私有的執行目錄；不含任何題目檔案。 */
   directory: string; model: string; systemPrompt: string; tools: Tool[]; maxRetries: number;
   /** 每批工具結束先更新狀態（掃描、追蹤重複操作）；不送訊息也不 mark。finish 批次與全無效呼叫批次不呼叫。 */
@@ -51,7 +53,7 @@ export interface AgentOptions {
   commitTurnEnd?: (notice: AgentNotice, messageId: string) => void | Promise<void>;
   /** 壓縮完成後建立合併訊息（筆記、探索、pending 路由與提醒、已載入 Skill 索引）；contextWindow 用於重注預算。 */
   buildCompaction?: (contextWindow: number) => AgentCompactionInjection | undefined | Promise<AgentCompactionInjection | undefined>;
-  /** solver 自訂壓縮摘要的宿主事實（任務、筆記、探索、檔案）；verifier 一律用 Pi 預設摘要。 */
+  /** solver 自訂壓縮摘要的宿主事實（任務、筆記、探索、檔案）；branch 與 verifier 一律用 Pi 預設摘要。 */
   getCompactionSnapshot?: () => CompactionHostSnapshot;
   /** 會話結束時通知；用於記錄仍未送出的 deferred。 */
   onSessionEnd?: () => void;
@@ -64,8 +66,10 @@ export interface AgentOptions {
 /** 一次 `ask` 的結束事實。 */
 export interface Reply { text: string; finishReason: string; toolCalls: number; error?: string }
 export interface Agent {
-  /** 送一則訊息並等 Pi 跑完所有工具回合與重試。 */
-  ask(text: string, purpose: string): Promise<Reply>;
+  /** 送一則訊息並等 Pi 跑完所有工具回合與重試；`extra` 併入 `message.sent` 紀錄。 */
+  ask(text: string, purpose: string, extra?: Record<string, unknown>): Promise<Reply>;
+  /** 本會話最後一段非空的模型文字（含中止時的部分內容）；`Reply.text` 只看最後一則回覆，中止時可能是空的。 */
+  lastText(): string;
   abort(): Promise<void>;
   close(): void;
 }
@@ -117,7 +121,7 @@ function limitText(text: string): string {
 export async function openAgent(options: AgentOptions): Promise<Agent> {
   const { gateway, session: id, role, challenge } = options, { trace } = gateway;
   const at = { session: id, role, challenge };
-  let compacting = false, legacyReminded = false, finished = false, messageNumber = 0;
+  let compacting = false, legacyReminded = false, finished = false, messageNumber = 0, lastNonEmptyText = '';
   /** tool call id → 產生它的請求序號。 */
   const origin = new Map<string, number>();
   /** 本批工具紀錄：tool_execution_end 不刪除，等 turn_end 統一處理後再清。 */
@@ -133,7 +137,7 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
   let activeSession: AgentSession | undefined;
 
   const runtime = await createModelRuntime(gateway, {
-    ...at, kind: () => compacting ? 'compaction' : 'turn', onFatal: options.onFatal,
+    ...at, kind: () => compacting ? 'compaction' : 'turn', onFatal: options.onFatal, ...(options.budget ? { budget: options.budget } : {}),
     onRequest: (request, sent) => {
       if (compacting) return;
       for (const [index, message] of sent.entries()) {
@@ -156,6 +160,8 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
         lifecycle.summaryUsage = addUsage(lifecycle.summaryUsage, reportedUsage(message));
         return;
       }
+      const said = message.content.flatMap(part => part.type === 'text' ? [part.text] : []).join('').trim();
+      if (said) lastNonEmptyText = said;
       for (const part of message.content) if (part.type === 'toolCall') origin.set(part.id, request);
     }
   });
@@ -193,7 +199,7 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
       };
       outcomes.set(callID, record);
       const control = new AbortController();
-      const deadline = Math.min(gateway.budget.deadline, Date.now() + (tool.timeout?.(args) ?? 15_000));
+      const deadline = Math.min((options.budget ?? gateway.budget).deadline, Date.now() + (tool.timeout?.(args) ?? 15_000));
       const forward = () => control.abort('cancelled');
       signal?.addEventListener('abort', forward, { once: true });
       if (signal?.aborted) forward();
@@ -315,7 +321,7 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
         trace.event('compaction.start', { ...at, cycle, reason: event.reason, tokensBefore: p.tokensBefore, splitTurn: p.isSplitTurn, previousSummary: p.previousSummary ?? null,
           summarized: [...p.messagesToSummarize, ...p.turnPrefixMessages].map(m => trace.blob(m)), kept: kept.flatMap(e => e.type === 'message' ? [trace.blob(e.message)] : []) });
       } catch (error) { hookError('compaction.start', error); }
-      // verifier 用 Pi 預設摘要，不帶 CTF 模板與宿主快照。
+      // branch 與 verifier 用 Pi 預設摘要，不帶 CTF 模板與宿主快照。
       return role === 'solver' ? solverSummary(event, ctx, cycle) : undefined;
     });
     pi.on('session_compact', async event => {
@@ -496,9 +502,9 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
 
   const last = (): AssistantMessage | undefined => (session.messages as AgentMessage[]).findLast((m): m is AssistantMessage => m.role === 'assistant');
   return {
-    async ask(text, purpose) {
+    async ask(text, purpose, extra) {
       const before = last(), callsBefore = origin.size;
-      track(purpose, text);
+      track(purpose, text, extra);
       await session.prompt(text, { expandPromptTemplates: false });
       const reply = last();
       if (!reply || reply === before) return { text: '', finishReason: 'error', toolCalls: 0, error: 'no model output' };
@@ -507,6 +513,7 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
         ...(reply.stopReason === 'error' || reply.stopReason === 'aborted' ? { error: reply.errorMessage ?? reply.stopReason } : {})
       };
     },
+    lastText: () => lastNonEmptyText,
     abort: () => session.abort(),
     close() {
       try { options.onSessionEnd?.(); }

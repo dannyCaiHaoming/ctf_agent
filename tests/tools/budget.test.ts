@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
-import { RunBudget } from '../../apps/launcher/src/budget.js';
+import { BranchBudget, BranchBudgetExceeded, BranchClosed, branchReportReserveMs, BudgetExceeded, RunBudget } from '../../apps/launcher/src/budget.js';
+import { RequestSemaphore } from '../../apps/launcher/src/model-stream.js';
 import type { Budget } from '../../apps/launcher/src/profile.js';
 
 const limits = { wallClockMs: 1000, maxSteps: 2, maxToolJobs: 1, maxObservableTokens: 100, httpRatePerSecond: 1, httpBurst: 2, maxHttpHops: 3 } as Budget;
@@ -60,4 +61,83 @@ it('驗證時間保護：30 分鐘保留 90 秒、5 分鐘 60 秒，短批次封
   expect(at(4_000, 0).verifyReserveSeconds()).toBe(1);
   expect(at(1_800_000, 1_720_000).verifyTimeRefusal()).toEqual({ leftSeconds: 80, requiredSeconds: 90 });
   expect(at(1_800_000, 1_710_000).verifyTimeRefusal()).toBeUndefined();
+});
+
+const shared = { ...limits, wallClockMs: 60_000, maxSteps: 40, maxToolJobs: 12, maxObservableTokens: 400_000, maxHttpHops: 40, httpBurst: 40, httpRatePerSecond: 40 } as Budget;
+const usage = (input: number, output: number) => ({ input, output, cacheRead: 0, cacheWrite: 0 });
+
+it('分支只限時間：超過舊子上限的呼叫、job 與 hop 照常准入，用量同時記進分支與共用預算', () => {
+  const parent = new RunBudget(shared, Infinity, () => 0);
+  const branch = new BranchBudget(parent, Infinity, Infinity, () => 0);
+  for (let i = 0; i < 12; i++) branch.settleModelCall(branch.admitModelCall(100), usage(10, 20));
+  branch.settleModelCall(branch.admitModelCall(100), undefined);
+  for (let i = 0; i < 7; i++) branch.admitJob();
+  for (let i = 0; i < 30; i++) expect(branch.admitHop(`http://t${i}.test`)).toBeTypeOf('function');
+  expect(branch.atSoftLimit()).toBe(false);
+  expect([parent.modelCalls, parent.tokens, parent.usageUnavailable, parent.jobs, parent.hops]).toEqual([13, 360, 1, 7, 30]);
+  expect(branch.snapshot()).toMatchObject({ modelCalls: 13, observableTokens: 360, usageUnavailable: 1, observableTokensIsLowerBound: true, jobs: 7, httpHops: 30 });
+  expect(branch.remaining()).toMatchObject({ modelCalls: 27, jobs: 5, httpHops: 10 });
+});
+
+it('回報保留時間：批次兩成夾在 5–20 秒，短批次不超過一半', () => {
+  expect([5_000, 6_000, 10_000, 30_000, 90_000, 300_000].map(ms => branchReportReserveMs(ms))).toEqual([2_500, 3_000, 5_000, 6_000, 18_000, 20_000]);
+});
+
+it('分支時間：softDeadline 後拒絕新 job 但模型仍可用；剩餘秒數夾到本分支硬截止', () => {
+  let now = 0;
+  const parent = new RunBudget(shared, 60_000, () => now);
+  const branch = new BranchBudget(parent, 30_000, 25_000, () => now);
+  expect(branch.remaining().seconds).toBe(30);
+  branch.admitJob();
+  now = 25_000;
+  expect(branch.atSoftLimit()).toBe(true);
+  expect(() => branch.checkJobAvailable()).toThrow(BranchBudgetExceeded);
+  expect(() => branch.admitJob()).toThrow('branch_budget_exceeded deadline');
+  expect(branch.admitModelCall(1)).toBe(1);
+  expect([parent.jobs, branch.jobs, branch.modelCalls]).toEqual([1, 1, 1]);
+});
+
+it('回報登記後拒絕新的模型、job 與 HTTP 准入；共用上限用完仍由父預算拒絕且不記到分支', () => {
+  const parent = new RunBudget({ ...shared, maxSteps: 10, maxToolJobs: 0, maxHttpHops: 0 }, Infinity, () => 0);
+  const branch = new BranchBudget(parent, Infinity, Infinity, () => 0);
+  for (let i = 0; i < 10; i++) parent.settleModelCall(parent.admitModelCall(1), undefined);
+  expect(() => branch.admitModelCall(1)).toThrow(BudgetExceeded);
+  expect(() => branch.admitJob()).toThrow(BudgetExceeded);
+  expect(branch.admitHop('http://t.test')).toBe('http run total');
+  expect([branch.modelCalls, branch.jobs, branch.hops]).toEqual([0, 0, 0]);
+  branch.close();
+  for (const admit of [() => branch.admitModelCall(1), () => branch.checkJobAvailable(), () => branch.assertOpen()]) expect(admit).toThrow(BranchClosed);
+  expect([branch.admitHop('http://t.test'), branch.admitHttp('c', false)]).toEqual(['branch_closed', 'branch_closed']);
+});
+
+it('目標流量：分支在途最多 6 個，其餘 2 個留給 lead；各題分開計', () => {
+  const parent = new RunBudget(limits, Infinity);
+  const branch = new BranchBudget(parent, Infinity, Infinity);
+  const held = Array.from({ length: 6 }, () => branch.admitHttp('a', false));
+  expect(held.every(s => typeof s === 'function')).toBe(true);
+  expect(branch.admitHttp('a', false)).toBe('branch http limit');
+  expect(branch.admitHttp('b', false)).toBeTypeOf('function');
+  expect(parent.admitHttp('a', false)).toBeTypeOf('function');
+  expect(parent.admitHttp('a', false)).toBeTypeOf('function');
+  expect(parent.admitHttp('a', false)).toBe('http limit');
+  (held[0] as () => void)();
+  expect(branch.admitHttp('a', false)).toBeTypeOf('function');
+});
+
+it('全域請求名額：依序排隊，中止即退隊不佔名額，重複釋放只算一次', async () => {
+  const slots = new RequestSemaphore(1), order: string[] = [], cancelled = new AbortController();
+  const first = await slots.acquire();
+  const dropped = slots.acquire(cancelled.signal).then(() => order.push('dropped-got-slot'), () => order.push('dropped'));
+  const second = slots.acquire().then(release => { order.push('second'); return release; });
+  const third = slots.acquire().then(release => { order.push('third'); return release; });
+  cancelled.abort(new Error('stop'));
+  await dropped;
+  first(); first();
+  const releaseSecond = await second;
+  await new Promise(resolve => setImmediate(resolve));
+  expect(order).toEqual(['dropped', 'second']);
+  releaseSecond();
+  (await third)();
+  expect(order).toEqual(['dropped', 'second', 'third']);
+  await expect(slots.acquire(cancelled.signal)).rejects.toThrow('stop');
 });

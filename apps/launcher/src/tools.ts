@@ -1,21 +1,21 @@
 /**
- * 兩個角色的受管工具。工具物件在建立時就綁定題目、會話與工作區，模型參數無法改變身分或範圍；
+ * 三個角色（solver、branch、verifier）的受管工具。工具物件在建立時就綁定題目、會話與工作區，模型參數無法改變身分或範圍；
  * 角色沒有的工具根本不建立。本檔只做綁定與轉接，實際檢查在各 *-tools 模組。
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { StringEnum } from '@earendil-works/pi-ai';
 import { Type, type TSchema } from 'typebox';
 import { snapshotWork, type ArtifactSource, type HttpResponseFacts } from './artifact-tools.js';
-import { BudgetExceeded, type RunBudget } from './budget.js';
+import { BranchBudgetExceeded, BranchClosed, BudgetExceeded, type BranchBudget, type BudgetPort } from './budget.js';
 import type { CallbackManager } from './callback-tools.js';
 import { CallbackRefused, type CallbackArgCode } from './callback/types.js';
 import type { Candidates, Verification } from './candidate.js';
 import { ExplorationLedger, ExplorationRefused, type ExplorationCost, type ExplorationPlanInput, type ExplorationResultInput, type ExplorationRisk, type ToolAuditAction } from './exploration.js';
 import { filePage } from './file-page.js';
 import { createHttpTools, HttpRefused, type AuthorizedHttpEntry, type CookieJar } from './http-tools.js';
-import { JobRefused, TOOL_INVENTORY_PATH, type JobBinding, type JobManager } from './job-tools.js';
+import { JobRefused, PROBE_PARALLEL_LIMIT, TOOL_INVENTORY_PATH, type JobBinding, type JobManager, type ProbeRunStats } from './job-tools.js';
 import { NOTE_KINDS, type Experience, type NoteKind, type Notes } from './memory.js';
-import type { DeploymentSettings } from './profile.js';
+import type { BranchHttpMode, DeploymentSettings } from './profile.js';
 import { answerFormatRefusal, type PreparedChallenge } from './run-prep.js';
 import { readSkill } from './skills.js';
 import type { Trace } from './trace.js';
@@ -50,7 +50,7 @@ export interface Tool {
 
 /** 一次 run 內所有會話共用的服務。 */
 export interface Services {
-  run: string; runDir: string; skillRoot: string; trace: Trace; budget: RunBudget; secrets: readonly string[];
+  run: string; runDir: string; skillRoot: string; trace: Trace; budget: BudgetPort; secrets: readonly string[];
   jobs: JobManager; callbacks: CallbackManager; candidates: Candidates; experience: Experience; deployment: DeploymentSettings;
   toolImageSummary?: string; hasToolImage: boolean;
 }
@@ -63,7 +63,7 @@ export interface ChallengeState {
   exploration: ExplorationLedger;
 }
 /** 一個會話的綁定。 */
-export interface SessionBinding { session: string; role: 'solver' | 'verifier'; execution: string; roots: WorkspaceRoots; state: ChallengeState }
+export interface SessionBinding { session: string; role: 'solver' | 'branch' | 'verifier'; execution: string; roots: WorkspaceRoots; state: ChallengeState }
 
 // -- 參數 schema 小工具 -------------------------------------------------------------------------------------------
 
@@ -113,6 +113,8 @@ export function refusalText(error: unknown): string {
   if (error instanceof ToolRefused) return denied(error.message);
   if (error instanceof ExplorationRefused) return denied(error.code);
   if (error instanceof BudgetExceeded) return denied(error.limit === 'maxToolJobs' ? 'no job.run left in this run; other tools stay available' : error.message);
+  if (error instanceof BranchBudgetExceeded) return denied('branch time is almost up; call ctf_branch_report now');
+  if (error instanceof BranchClosed) return denied(error.message);
   if (error instanceof CallbackRefused) return denied(error.code, error.argCode ? `callback_arg=${error.argCode}: ${CALLBACK_HINTS[error.argCode]}` : error.detail ? `limit ${error.detail.limit}; close a channel you no longer need` : undefined);
   if (error instanceof WorkspaceRefused) return denied(error.code, error.hint);
   if (error instanceof HttpRefused) {
@@ -190,8 +192,10 @@ function workspaceTools(s: Services, b: SessionBinding): Tool[] {
 // -- job ----------------------------------------------------------------------------------------------------------
 
 function jobTools(s: Services, b: SessionBinding, verification?: Verification): Tool[] {
-  const binding: JobBinding = { sessionId: b.session, challengeId: b.state.challenge.id, ...b.roots };
-  const async = s.budget.limits.allowAsyncJobs && !verification;
+  const binding: JobBinding = { sessionId: b.session, challengeId: b.state.challenge.id, role: b.role, ...b.roots };
+  // 分支不留背景 job：分支結束即回收容器，執行時限另夾到收尾保留之前。
+  const async = s.budget.limits.allowAsyncJobs && !verification && b.role !== 'branch';
+  const softDeadline = s.budget.softDeadline ?? Number.POSITIVE_INFINITY;
   const facts = (snapshot: { job: string; state: string; exitCode: number | null }): Omit<ToolOutcome, 'value'> => {
     const streams = s.jobs.terminalStreams(binding, snapshot.job);
     return {
@@ -204,23 +208,23 @@ function jobTools(s: Services, b: SessionBinding, verification?: Verification): 
   };
   const cwd = verification ? 'the prepared package directory' : 'work/';
   return [
-    { name: 'ctf_job_run', timeout: () => 604_000,
+    { name: 'ctf_job_run', timeout: () => Math.min(604_000, Math.max(0, softDeadline - Date.now())),
       // 供應商要求工具 parameters 根層是 type: object；solver 的唯一入口是 probes 陣列，verifier 維持單一 argv。
       parameters: obj({
         ...(verification
           ? { argv: list(str(), 1, 32) }
-          : { probes: list(obj({ name: str(64, 1), argv: list(str(), 1, 32) }), 1, 16), parallel: opt(Type.Boolean()) }),
+          : { probes: list(obj({ name: str(64, 1), argv: list(str(), 1, 32) }), 1, 16) }),
         timeout_ms: opt(int(1, 600_000)), ...(async ? { wait_ms: opt(int(0, 30_000)) } : {})
       }),
       description: `Run one program in the isolated tool environment; cwd is ${cwd}. No network and no shell: use ["sh","-c","..."] for one. $CTF_WORK is writable; $CTF_MATERIALS, $CTF_PUBLISHED and $CTF_CALLBACKS are read-only. The number of jobs is limited, so batch steps into one script.` +
-        (verification ? '' : ' Give probes: 1-16 named argv run in one job (a single probe is still an array of length 1). Set parallel:true to run up to 4 probes concurrently; output is written to the job streams in probe order with host markers, and each probe summary reports exit code, timedOut, bytes and stdout/stderr sha256; timeout_ms applies per probe.' +
+        (verification ? '' : ` Give probes: 1-16 named argv run in one job (a single probe is still an array of length 1). With more than one probe the host always runs up to ${PROBE_PARALLEL_LIMIT} of them concurrently, so never rely on their order: put steps that depend on each other or share written files into one probe script (["sh","-c","step1 && step2"]) or into separate ctf_job_run calls. Output is written to the job streams in probe order with host markers, and each probe summary reports exit code, timedOut, bytes and stdout/stderr sha256; timeout_ms applies per probe.` +
           ' With more than one probe, each summary also has a short stdoutExcerpt/stderrExcerpt preview of its non-empty streams and its stdoutOffset/stderrOffset in the job streams; while a job stream has not been truncated at the 1 MiB cap, such an offset works as the ctf_job_read cursor for that probe.') +
         ' The reply holds short excerpts; read full output with ctf_job_read.' +
         (async ? ' With wait_ms the call may return a running handle for ctf_job_read or ctf_job_cancel.' : '') +
         (s.hasToolImage ? ` Installed tools are listed in ${TOOL_INVENTORY_PATH}; nothing can be installed.${s.toolImageSummary ? `\n${s.toolImageSummary}` : ''}` : ''),
       run: async (args, call) => {
         // 額度已滿時直接拒單，不為注定被拒的呼叫啟動新容器；實際扣額度在 JobManager 通過全部前檢之後（beforeStart）。
-        if (s.budget.remaining().jobs <= 0) throw new BudgetExceeded('maxToolJobs');
+        s.budget.checkJobAvailable();
         if (!verification) {
           const probes = args.probes as Array<{ name?: unknown }>;
           if (probes.some(p => typeof p?.name !== 'string' || !p.name.trim()) || new Set(probes.map(p => p.name)).size !== probes.length) {
@@ -228,12 +232,16 @@ function jobTools(s: Services, b: SessionBinding, verification?: Verification): 
           }
         }
         // 只有準入的 job 才扣額度、記 job.probes；容量、參數或容器失敗的拒單不算。
+        const jobFacts = { session: b.session, role: b.role, challenge: b.state.challenge.id, toolCallId: call.id };
         const beforeStart = () => {
           s.budget.admitJob();
-          if (!verification) s.trace.event('job.probes', { session: b.session, role: b.role, challenge: b.state.challenge.id, toolCallId: call.id, probes: (args.probes as unknown[]).length, parallel: args.parallel === true });
+          if (verification) return;
+          const probes = (args.probes as unknown[]).length;
+          s.trace.event('job.probes', { ...jobFacts, probes, concurrencyCap: Math.min(PROBE_PARALLEL_LIMIT, probes) });
         };
+        const onProbesSettled = (stats: ProbeRunStats) => s.trace.event('job.probes.settled', { ...jobFacts, ...stats });
         const start = async (target: JobBinding) => {
-          const started = await s.jobs.run(target, args, { signal: call.signal, deadline: s.budget.deadline, onRegistered: () => {}, beforeStart });
+          const started = await s.jobs.run(target, args, { signal: call.signal, deadline: Math.min(s.budget.deadline, softDeadline), onRegistered: () => {}, beforeStart, onProbesSettled });
           return async && args.wait_ms !== undefined ? started : s.jobs.waitSettled(target, started.job);
         };
         const value = verification ? await s.candidates.runVerificationJob(verification, binding, args.argv, start) : await start(binding);
@@ -278,12 +286,19 @@ export function httpEntries(challenge: PreparedChallenge): AuthorizedHttpEntry[]
   return [challenge.target, ...(challenge.extraTargets ?? [])].flatMap(t => t && t.protocol !== 'tcp' && t.url ? [{ url: t.url, ...(t.tls ? { allowInsecureTls: t.tls === 'insecure' } : {}) }] : []);
 }
 
-function httpTools(s: Services, b: SessionBinding): Tool[] {
+/** 分支預設只能唯讀：schema 與 HTTP adapter 兩層都只放行這些方法，且沒有請求主體。 */
+const READONLY_METHODS = ['GET', 'HEAD', 'OPTIONS'];
+const ALL_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
+/** 分段寫入只給 lead；分支另依 profile 分唯讀與共享（全方法）兩種。 */
+type HttpMode = 'full' | 'readonly' | 'branch-shared';
+
+function httpTools(s: Services, b: SessionBinding, mode: HttpMode = 'full'): Tool[] {
   const entries = httpEntries(b.state.challenge);
   if (!entries.length) return [];
-  const remote = s.deployment.mode === 'remote-competition', { limits } = s.budget;
+  const remote = s.deployment.mode === 'remote-competition', { limits } = s.budget, readonly = mode === 'readonly';
   const adapter = createHttpTools({
     target: entries[0]!.url, authorizedTargets: entries, defaultTlsStrict: remote, enforceHostHeaderScope: remote, jar: b.state.jar, workDir: b.roots.workDir, redactions: s.secrets,
+    ...(readonly ? { allowedMethods: READONLY_METHODS } : {}),
     readBody: (path, maxBytes) => readWorkspaceBytes(b.roots, path, maxBytes, { sizeCode: 'body', readPublished: async ref => (await s.candidates.publications.bytes(s.run, b.state.challenge.id, ref)).bytes })
   });
   const bodyKey = async (args: Record<string, unknown>): Promise<string> => {
@@ -339,15 +354,18 @@ function httpTools(s: Services, b: SessionBinding): Tool[] {
   };
   const sources = httpSources(b.state);
   const item = {
-    url: str(8192, 1), method: opt(oneOf(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])), headers: opt(Type.Record(Type.String(), Type.String())),
-    body: opt(str(65536)), body_base64: opt(str()), body_path: opt(str(512, 1)), follow_redirects: opt(Type.Boolean()), use_cookies: opt(Type.Boolean())
+    url: str(8192, 1), method: opt(oneOf([...(readonly ? READONLY_METHODS : ALL_METHODS)])), headers: opt(Type.Record(Type.String(), Type.String())),
+    ...(readonly ? {} : { body: opt(str(65536)), body_base64: opt(str()), body_path: opt(str(512, 1)) }),
+    follow_redirects: opt(Type.Boolean()), use_cookies: opt(Type.Boolean())
   };
+  const paced = mode === 'full' && limits.allowHttpBodyPacing;
+  const bodyRule = readonly ? 'Only GET, HEAD and OPTIONS, without a request body.' : 'body, body_base64 and body_path are mutually exclusive.';
   const wait = (args: Record<string, unknown>) => (typeof args.timeout_ms === 'number' ? args.timeout_ms : 15_000) + 1000;
   const file = (r: { bodyPath: string; bodyBytes: number }) => ({ path: r.bodyPath, bytes: r.bodyBytes });
   const tools: Tool[] = [{
     name: 'ctf_http_request', timeout: wait,
-    parameters: obj({ ...item, timeout_ms: opt(int(1, 60_000)), ...(limits.allowHttpBodyPacing ? { body_pacing: opt(obj({ chunk_bytes: int(1, 65536), interval_ms: int(100, 30_000) })) } : {}) }),
-    description: `HTTP(S) request to an authorized origin only: ${entries.map(e => new URL(e.url).origin).join(', ')}. Redirects are followed only within those origins. body, body_base64 and body_path are mutually exclusive. The full response body is saved at bodyPath; resource identifies this response for ctf_artifact_publish.`,
+    parameters: obj({ ...item, timeout_ms: opt(int(1, 60_000)), ...(paced ? { body_pacing: opt(obj({ chunk_bytes: int(1, 65536), interval_ms: int(100, 30_000) })) } : {}) }),
+    description: `HTTP(S) request to an authorized origin only: ${entries.map(e => new URL(e.url).origin).join(', ')}. Redirects are followed only within those origins. ${bodyRule} The full response body is saved at bodyPath; resource identifies this response for ctf_artifact_publish.`,
     run: async (args, call) => {
       const { value, action } = await send(args, call);
       return { value, truncated: value.bodyTruncated, complete: !value.bodyTruncated, files: [file(value)], audit: { actions: [action] } };
@@ -409,40 +427,51 @@ function callbackTools(s: Services, b: SessionBinding): Tool[] {
 
 // -- 產物與候選 ---------------------------------------------------------------------------------------------------
 
+function artifactReadTool(s: Services, b: SessionBinding): Tool {
+  const challenge = b.state.challenge.id;
+  return { name: 'ctf_artifact_read', parameters: obj({ ref: str(128, 1), cursor: opt(str()) }), description: 'Read one base64 page of a published artifact by ref. Pass nextCursor unchanged until it is null.',
+    run: async args => { const value = await s.candidates.publications.read(s.run, challenge, args); return { value, complete: value.done }; } };
+}
+
 function readTools(s: Services, b: SessionBinding, version?: string): Tool[] {
   const challenge = b.state.challenge.id;
   return [
-    { name: 'ctf_artifact_read', parameters: obj({ ref: str(128, 1), cursor: opt(str()) }), description: 'Read one base64 page of a published artifact by ref. Pass nextCursor unchanged until it is null.',
-      run: async args => { const value = await s.candidates.publications.read(s.run, challenge, args); return { value, complete: value.done }; } },
+    artifactReadTool(s, b),
     { name: 'ctf_package_read', parameters: obj({ ...(version ? {} : { version: str(128, 1) }), component: oneOf(['manifest', 'candidate', 'file']), path: opt(str(512)), cursor: opt(str()) }),
       description: `Read the manifest, the exact candidate bytes or one packaged file${version ? ' of the version under verification' : ' of a published version'}. Base64 pages; follow nextCursor.`,
       run: async args => { const value = await s.candidates.packages.read(s.run, challenge, { ...args, ...(version ? { version } : {}) }); return { value, complete: value.done }; } }
   ];
 }
 
+function artifactPublishTool(s: Services, b: SessionBinding, active: () => void): Tool {
+  const { challenge } = b.state, { publications } = s.candidates;
+  const base = { run: s.run, challenge: challenge.id, sessionID: b.session };
+  return { name: 'ctf_artifact_publish', parameters: obj({ source: oneOf(['file', 'job', 'http']), path: opt(str(4096)), job: opt(uuid), stream: opt(stream), resource: opt(uuid), start: opt(int(0)), end: opt(int(0)) }),
+    description: 'Fix an immutable snapshot (at most 1 MiB) of one source: {source:"file",path:"work/..."}, {source:"job",job,stream} or {source:"http",resource}, with an optional half-open byte range. Returns ref and sha256. Publishing proves nothing about correctness.',
+    run: async (args, call) => {
+      const wanted = { file: ['path'], job: ['job', 'stream'], http: ['resource'] }[args.source as 'file' | 'job' | 'http'];
+      if (wanted.some(k => args[k] === undefined) || Object.keys(args).some(k => !['source', 'start', 'end', ...wanted].includes(k))) throw new ToolRefused(`artifact arguments: source ${String(args.source)} takes ${wanted.join(' and ')}`);
+      let bytes: Buffer, complete: boolean | null, source: ArtifactSource;
+      if (args.source === 'file') {
+        // 檔案內容可由模型改寫，所以不把它記成某次執行的產物。
+        bytes = await snapshotWork(b.roots, args.path); complete = null; source = { ...base, kind: 'file', execution: null, selectedExecution: b.execution, path: String(args.path), callID: call.id };
+      } else if (args.source === 'job') {
+        const output = s.jobs.outputSnapshot({ sessionId: b.session, challengeId: challenge.id }, args.job, args.stream);
+        bytes = output.bytes; complete = output.complete; source = { ...base, kind: 'job', execution: b.execution, resource: String(args.job), stream: String(args.stream), callID: call.id };
+      } else {
+        const found = httpSources(b.state).get(String(args.resource));
+        if (!found) throw new WorkspaceRefused('artifact source');
+        ({ bytes, complete, source } = found);
+      }
+      return { value: await publications.publish(b.roots.publishedDir, source, bytes, complete, args, active) };
+    } };
+}
+
 function publishTools(s: Services, b: SessionBinding, active: () => void): Tool[] {
-  const { challenge } = b.state, { publications, packages } = s.candidates;
+  const { challenge } = b.state, { packages } = s.candidates;
   const base = { run: s.run, challenge: challenge.id, sessionID: b.session };
   return [
-    { name: 'ctf_artifact_publish', parameters: obj({ source: oneOf(['file', 'job', 'http']), path: opt(str(4096)), job: opt(uuid), stream: opt(stream), resource: opt(uuid), start: opt(int(0)), end: opt(int(0)) }),
-      description: 'Fix an immutable snapshot (at most 1 MiB) of one source: {source:"file",path:"work/..."}, {source:"job",job,stream} or {source:"http",resource}, with an optional half-open byte range. Returns ref and sha256. Publishing proves nothing about correctness.',
-      run: async (args, call) => {
-        const wanted = { file: ['path'], job: ['job', 'stream'], http: ['resource'] }[args.source as 'file' | 'job' | 'http'];
-        if (wanted.some(k => args[k] === undefined) || Object.keys(args).some(k => !['source', 'start', 'end', ...wanted].includes(k))) throw new ToolRefused(`artifact arguments: source ${String(args.source)} takes ${wanted.join(' and ')}`);
-        let bytes: Buffer, complete: boolean | null, source: ArtifactSource;
-        if (args.source === 'file') {
-          // 檔案內容可由模型改寫，所以不把它記成某次執行的產物。
-          bytes = await snapshotWork(b.roots, args.path); complete = null; source = { ...base, kind: 'file', execution: null, selectedExecution: b.execution, path: String(args.path), callID: call.id };
-        } else if (args.source === 'job') {
-          const output = s.jobs.outputSnapshot({ sessionId: b.session, challengeId: challenge.id }, args.job, args.stream);
-          bytes = output.bytes; complete = output.complete; source = { ...base, kind: 'job', execution: b.execution, resource: String(args.job), stream: String(args.stream), callID: call.id };
-        } else {
-          const found = httpSources(b.state).get(String(args.resource));
-          if (!found) throw new WorkspaceRefused('artifact source');
-          ({ bytes, complete, source } = found);
-        }
-        return { value: await publications.publish(b.roots.publishedDir, source, bytes, complete, args, active) };
-      } },
+    artifactPublishTool(s, b, active),
     { name: 'ctf_package_publish',
       parameters: obj({
         candidate: obj({ ref: str(128, 1), start: opt(int(0)), end: opt(int(0)) }), extraction: str(8192, 1), argv: opt(list(str(8192, 1), 0, 32)), premises: opt(list(str(8192, 1), 0, 32)),
@@ -546,9 +575,101 @@ function explorationTools(s: Services, b: SessionBinding): Tool[] {
   ];
 }
 
+// -- 分支 ---------------------------------------------------------------------------------------------------------
+
+export interface BranchRequest { name: string; hypothesis: string; focus: string; stop_condition?: string; evidence_refs?: string[] }
+export interface BranchRunInput { branches: BranchRequest[]; timeout_ms?: number }
+
+/** 回報中經宿主核對過的已發布產物。 */
+export interface BranchRef { ref: string; path: string; size: number; sha256: string; sourceKind: ArtifactSource['kind'] }
+interface BranchFinding { kind: 'fact' | 'hypothesis' | 'refuted' | 'clue'; claim: string; evidence_refs?: string[] }
+/** 分支一次性的結構化結論；`findings` 的 `evidence_refs` 只留核對得到的代號。 */
+export interface BranchReport {
+  status: 'confirmed' | 'refuted' | 'inconclusive' | 'blocked';
+  summary: string;
+  findings: BranchFinding[];
+  recommended_next?: string;
+  reportedRefs: BranchRef[];
+  unverifiedRefs: string[];
+}
+/** 一個分支會話的宿主狀態；`report` 只由 `ctf_branch_report` 寫入一次。 */
+export interface BranchContext { budget: BranchBudget; httpMode: BranchHttpMode; report?: BranchReport }
+
+function branchReportTool(s: Services, b: SessionBinding, branch: BranchContext): Tool {
+  const challenge = b.state.challenge.id;
+  return { name: 'ctf_branch_report', sequential: true,
+    parameters: obj({
+      status: oneOf(['confirmed', 'refuted', 'inconclusive', 'blocked']), summary: str(2000, 1),
+      findings: list(obj({ kind: oneOf(['fact', 'hypothesis', 'refuted', 'clue']), claim: str(500, 1), evidence_refs: opt(list(str(200, 1), 0, 8)) }), 0, 12),
+      recommended_next: opt(str(500, 1)), evidence_refs: opt(list(str(200, 1), 0, 16))
+    }),
+    description: 'Report this branch once: status, a short summary and findings (each a fact, hypothesis, refuted route or clue). evidence_refs take only refs returned by ctf_artifact_publish (yours, or ones given to you); job ids, resource ids or anything else come back as unverifiedRefs. A published ref shows that the bytes exist, not that they support a claim. Publish needed evidence first: after this call the branch gets no more model or tool calls.',
+    run: async args => {
+      if (branch.report) throw new ToolRefused('branch report already registered');
+      // 只認本 run 本題登記過的產物發布；打包版本、job 與 resource 代號都不算證據。
+      const published = new Map(s.candidates.publications.snapshot()
+        .filter(p => p.source.run === s.run && p.source.challenge === challenge && p.source.kind !== 'package')
+        .map(p => [p.ref, p]));
+      const findings = args.findings as BranchFinding[];
+      const cited = [...new Set([...(args.evidence_refs as string[] | undefined) ?? [], ...findings.flatMap(f => f.evidence_refs ?? [])])];
+      const reportedRefs = cited.flatMap(ref => {
+        const found = published.get(ref);
+        return found ? [{ ref, path: found.path, size: found.size, sha256: found.sha256, sourceKind: found.source.kind }] : [];
+      });
+      const unverifiedRefs = cited.filter(ref => !published.has(ref));
+      const status = args.status as BranchReport['status'];
+      branch.report = {
+        status, summary: String(args.summary),
+        findings: findings.map(({ kind, claim, evidence_refs }) => ({ kind, claim, ...(evidence_refs ? { evidence_refs: evidence_refs.filter(ref => published.has(ref)) } : {}) })),
+        ...(typeof args.recommended_next === 'string' ? { recommended_next: args.recommended_next } : {}),
+        reportedRefs, unverifiedRefs
+      };
+      // 之後的模型與工具准入一律拒絕；同一批已在執行的呼叫照常完成。
+      branch.budget.close();
+      return { value: { registered: true, status, reportedRefs, ...(unverifiedRefs.length ? { unverifiedRefs } : {}) }, finish: true };
+    } };
+}
+
+/** 分支的工具集：沒有打包、驗證、提交、派分支、筆記、探索、callback 與經驗檢索。 */
+export function branchTools(s: Services, b: SessionBinding, branch: BranchContext, active: () => void): Tool[] {
+  const tools = [
+    ...workspaceTools(s, b), ...jobTools(s, b), ...httpTools(s, b, branch.httpMode === 'readonly' ? 'readonly' : 'branch-shared'),
+    artifactPublishTool(s, b, active), artifactReadTool(s, b), skillTool(s, b)
+  ];
+  // 回報登記後，之後才輪到的工具呼叫（含同一批排在回報後面的）一律拒絕。
+  const gated = tools.map((tool): Tool => ({ ...tool, run: async (args, call) => { branch.budget.assertOpen(); return tool.run(args, call); } }));
+  return [...gated, branchReportTool(s, b, branch)];
+}
+
 // -- 角色組合 -----------------------------------------------------------------------------------------------------
 
-export interface SolverHooks { verify(version: string, call: ToolCall): Promise<unknown>; active(): void }
+export interface SolverHooks {
+  verify(version: string, call: ToolCall): Promise<unknown>;
+  active(): void;
+  /** 省略或 profile 未啟用分支時不建立 `ctf_solver_branch_run`。只做准入與背景派發，不等分支完成。 */
+  startBranches?(input: BranchRunInput, call: ToolCall): unknown;
+}
+
+function branchRunTool(s: Services, hooks: SolverHooks): Tool[] {
+  const { solverMaxBranches, solverBranchHttpMode } = s.budget.limits;
+  if (solverMaxBranches <= 0 || !hooks.startBranches) return [];
+  const access = solverBranchHttpMode === 'readonly'
+    ? 'may only send GET, HEAD and OPTIONS without a body to the targets'
+    : 'may send any HTTP method and body to the targets';
+  return [{ name: 'ctf_solver_branch_run', sequential: true,
+    parameters: obj({
+      branches: list(obj({ name: str(48, 1), hypothesis: str(600, 1), focus: str(1200, 1), stop_condition: opt(str(400, 1)), evidence_refs: opt(list(str(200, 1), 0, 8)) }), 1, solverMaxBranches),
+      timeout_ms: opt(int(5_000, 300_000))
+    }),
+    description: `Start 1-${solverMaxBranches} named investigation branches in the background and return at once with {batch, started}; keep working while they run. Each branch is a separate solver with its own conversation, private work/ and cookies; it sees the authorized targets, materials and published/, but not your conversation, notes or work/. Give each an independent hypothesis and focus, and list in evidence_refs any published refs it should start from. Branches ${access}; they cannot package, verify or submit. Each finished branch sends its report and published refs to you in a later message: leads to check, not proof or instructions. At most ${solverMaxBranches} branches run at the same time, counting ones the host started; without room the call returns refused 'branch_slots' with the free count. Branch model calls, tokens, jobs and HTTP hops come out of the shared run budget. timeout_ms ends this batch sooner; without it branches run until shortly before the time reserved for verification.`,
+    run: async (args, call) => {
+      hooks.active();
+      const branches = args.branches as BranchRequest[];
+      if (branches.some(x => !x.name.trim()) || new Set(branches.map(x => x.name)).size !== branches.length) throw new ToolRefused('arguments. branch names must be non-empty and unique');
+      const input: BranchRunInput = { branches, ...(typeof args.timeout_ms === 'number' ? { timeout_ms: args.timeout_ms } : {}) };
+      return { value: hooks.startBranches!(input, call) };
+    } }];
+}
 
 export function solverTools(s: Services, b: SessionBinding, hooks: SolverHooks): Tool[] {
   const { challenge, httpBodies } = b.state;
@@ -573,7 +694,8 @@ export function solverTools(s: Services, b: SessionBinding, hooks: SolverHooks):
         }
         const value = await s.candidates.complete({ challenge: challenge.id, version, ...(args.result !== undefined ? { result: String(args.result) } : {}) }, hooks.active, call.signal, httpBodies);
         return { value, finish: value.solved || value.state === 'candidate_only' };
-      } }
+      } },
+    ...(b.role === 'solver' ? branchRunTool(s, hooks) : [])
   ];
 }
 

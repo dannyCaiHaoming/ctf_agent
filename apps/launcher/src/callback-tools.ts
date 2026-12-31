@@ -39,7 +39,16 @@ interface ChannelRecord {
   droppedEvents: number;
   /** Static HTTP responses the backend reports as written (0 for channels without one). */
   staticServes: number;
+  /** Event count already merged by a successful poll; 0 until the model has read at least one event. Never in snapshot(). */
+  lastPolledEvents: number;
   savedBodyPaths: Map<number, string>;
+}
+
+/** One channel of the binding that already received inbound events the model has not read yet; host counters only. */
+export interface UnpolledCallbackChannel {
+  channel: string;
+  protocol: 'http' | 'tcp';
+  totalEvents: number;
 }
 
 /** The larger of two counters; a missing or non-finite report keeps the recorded integer. */
@@ -288,6 +297,7 @@ export class CallbackManager {
         totalEvents: 0,
         droppedEvents: 0,
         staticServes: 0,
+        lastPolledEvents: 0,
         savedBodyPaths: new Map()
       };
       if (this.stopped) {
@@ -365,6 +375,8 @@ export class CallbackManager {
 
     const polled = await this.backend.pollChannel({ token: record.token, cursor, limit, waitMs, signal });
     mergeStat(record, polled);
+    // 只有真的輪詢過才算是讀過；空輪詢與 close 合併的計數都不算，之後才入站的事件仍會被提醒。
+    record.lastPolledEvents = Math.max(record.lastPolledEvents, record.totalEvents);
     if (polled.closed && record.open) {
       record.open = false;
       record.closedAt ??= new Date().toISOString();
@@ -487,6 +499,25 @@ export class CallbackManager {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Channels of exactly this challenge and session that already received inbound events (`totalEvents > 0`) while no poll
+   * has read any of them yet. Read-only: it asks the backend's optional synchronous peek (never a poll or any I/O) and
+   * neither merges counters nor changes what `snapshot()` reports; a backend without the peek falls back to the
+   * counters merged by poll/close.
+   */
+  unpolledChannels(binding: { challengeId: string; sessionID: string }): UnpolledCallbackChannel[] {
+    const out: UnpolledCallbackChannel[] = [];
+    for (const record of this.channels.values()) {
+      if (record.challengeId !== binding.challengeId || record.sessionID !== binding.sessionID) continue;
+      const live = this.backend?.peekChannelStat?.(record.token);
+      const totalEvents = maxCount(record.totalEvents, live?.totalEvents);
+      if (totalEvents > 0 && record.lastPolledEvents === 0) {
+        out.push({ channel: record.channelId, protocol: record.protocol, totalEvents });
+      }
+    }
+    return out;
   }
 
   snapshot(): CallbackSnapshot {

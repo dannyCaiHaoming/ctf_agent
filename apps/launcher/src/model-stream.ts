@@ -1,5 +1,6 @@
 /**
  * Pi 與供應商之間唯一的模型請求出口。每次嘗試固定做四件事：預算准入 → 記錄實際送出的請求主體 → 送出並計時 → 記錄輸出與用量。
+ * 設了全域在途上限時，准入前先排隊取得名額，回應記錄完才釋放。
  * 工具迴圈、重試時機與上下文組裝都由 Pi 負責，這裡不改寫任何內容。
  */
 import {
@@ -12,7 +13,7 @@ import { streamSimple as responsesStream } from '@earendil-works/pi-ai/api/opena
 import { clampMaxTokensToContext } from '@earendil-works/pi-ai/api/simple-options';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { Dispatcher1Wrapper, EnvHttpProxyAgent } from 'undici';
-import { BudgetExceeded, type RunBudget, type TokenUsage } from './budget.js';
+import { BudgetExceeded, type BudgetPort, type RunBudget, type TokenUsage } from './budget.js';
 import { isPlainObject, PROVIDER_TIMER_MAX_MS, type LimitField, type LoadedPiConfig, type PiProvider, type ProviderTimeouts } from './pi-config.js';
 import type { BlobRef, Trace } from './trace.js';
 
@@ -35,9 +36,47 @@ export interface CallScope {
   onResponse(request: number, message: AssistantMessage): void;
   /** 預算用完或紀錄寫不進去：必須停止整個 run。 */
   onFatal(error: Error): void;
+  /** 分支的預算視角；省略時用整個 run 的共用預算。 */
+  readonly budget?: BudgetPort;
 }
 
-export interface ModelGateway { /** 整個 run 的請求流水號。 */ requests: number; trace: Trace; budget: RunBudget; providers: LoadedPiConfig['providers']; timeouts: ProviderTimeouts }
+export interface ModelGateway {
+  /** 整個 run 的請求流水號。 */
+  requests: number; trace: Trace; budget: RunBudget; providers: LoadedPiConfig['providers']; timeouts: ProviderTimeouts;
+  /** 全域在途請求上限；省略就不排隊。 */
+  semaphore?: RequestSemaphore;
+}
+
+/** 整個 run（跨題目、lead、分支與驗證者）同時在途的模型請求上限；FIFO 排隊，中止就退隊，不佔名額。 */
+export class RequestSemaphore {
+  #active = 0;
+  readonly #waiting: Array<() => void> = [];
+
+  constructor(readonly capacity: number) {}
+
+  /** 取得一個名額；回傳只生效一次的釋放函式。 */
+  acquire(signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (this.#active < this.capacity) { this.#active++; return Promise.resolve(this.#releaser()); }
+    return new Promise((resolve, reject) => {
+      const grant = () => { signal?.removeEventListener('abort', cancel); resolve(this.#releaser()); };
+      const cancel = () => { this.#waiting.splice(this.#waiting.indexOf(grant), 1); reject(signal!.reason); };
+      signal?.addEventListener('abort', cancel, { once: true });
+      this.#waiting.push(grant);
+    });
+  }
+
+  #releaser(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      // 有人排隊就直接交接名額，在途數不變。
+      const next = this.#waiting.shift();
+      if (next) next(); else this.#active--;
+    };
+  }
+}
 
 let requestDispatcher: { dispatcher: Dispatcher1Wrapper; timeoutMs: number } | undefined;
 /**
@@ -105,6 +144,8 @@ class SessionStream {
 
   constructor(private readonly gateway: ModelGateway, private readonly scope: CallScope) {}
 
+  get #budget(): BudgetPort { return this.scope.budget ?? this.gateway.budget; }
+
   readonly stream = (model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions = {}): AssistantMessageEventStream => {
     const output = createAssistantMessageEventStream();
     void this.#attempt(model, context, options, output);
@@ -112,8 +153,9 @@ class SessionStream {
   };
 
   async #attempt(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions, output: AssistantMessageEventStream): Promise<void> {
-    const { trace, budget } = this.gateway, provider = this.gateway.providers[model.provider];
-    const kind = this.scope.kind(), startedAt = Date.now();
+    const { trace } = this.gateway, budget = this.#budget, provider = this.gateway.providers[model.provider];
+    const kind = this.scope.kind();
+    let startedAt = Date.now(), queueWaitMs: number | undefined, release: (() => void) | undefined;
     // 壓縮只是整理既有對話；長思考曾吃光摘要的輸出額度。
     if (kind === 'compaction') options = { ...options, reasoning: undefined };
     let request: number | undefined, cap: number | undefined, status: number | undefined, firstTokenMs: number | undefined;
@@ -123,13 +165,26 @@ class SessionStream {
       const field = provider?.limitFields[model.id];
       if (!provider || !field) throw new Refused('model is not declared in the Pi config');
       options.signal?.throwIfAborted();
+      // 已回報的分支不再佔排隊名額；取得名額後 admitModelCall 會再查一次（排隊期間可能剛登記回報）。
+      budget.assertOpen?.();
+      const { semaphore } = this.gateway;
+      if (semaphore) {
+        const queuedAt = Date.now();
+        try { release = await semaphore.acquire(options.signal); }
+        finally {
+          // 排隊時間另記；延遲與請求逾時從離開佇列後起算。排隊中中止也一樣結算，否則排隊時間會混進延遲。
+          startedAt = Date.now();
+          queueWaitMs = Math.max(0, startedAt - queuedAt);
+        }
+        options.signal?.throwIfAborted();
+      }
       const wanted = Math.min(clampMaxTokensToContext(model, context, model.maxTokens), options.maxTokens ?? Number.MAX_SAFE_INTEGER);
       const admitted = cap = budget.admitModelCall(wanted);
       let sends = 0;
       const send: FetchFunction = async (input, init) => {
         // 一次嘗試只准一次 HTTP；adapter 自行重送會繞過預算與紀錄。3xx 不跟隨，避免金鑰送到別的來源。
         if (++sends > 1) throw refusal = new Refused('the adapter attempted a second HTTP request');
-        try { request = this.#recordRequest(model, kind, init?.body, options.reasoning); } catch (error) { refusal = error as Error; throw error; }
+        try { request = this.#recordRequest(model, kind, init?.body, options.reasoning, queueWaitMs); } catch (error) { refusal = error as Error; throw error; }
         const limit = typeof this.gateway.timeouts.requestMs === 'number' ? this.gateway.timeouts.requestMs : PROVIDER_TIMER_MAX_MS;
         const extended: RequestInit & { dispatcher: Dispatcher1Wrapper } = { ...init, redirect: 'manual', dispatcher: dispatcherFor(limit) };
         return globalThis.fetch(input, extended);
@@ -169,8 +224,9 @@ class SessionStream {
     try {
       const usage = reportedUsage(message);
       if (cap !== undefined) budget.settleModelCall(cap, usage);
-      this.#recordResponse(request, kind, message, { startedAt, status, firstTokenMs, timeout: clock.expired, usage });
+      this.#recordResponse(request, kind, message, { startedAt, status, firstTokenMs, timeout: clock.expired, usage, queueWaitMs });
     } catch (error) { refusal ??= error as Error; }
+    finally { release?.(); }
     if (refusal instanceof BudgetExceeded || trace.failure) this.scope.onFatal(trace.failure ?? refusal!);
     if (message.stopReason === 'error' || message.stopReason === 'aborted') output.push({ type: 'error', reason: message.stopReason, error: message });
     else output.push({ type: 'done', reason: message.stopReason as 'stop', message });
@@ -188,8 +244,8 @@ class SessionStream {
   }
 
   /** 記錄 fetch 收到的主體本身，也就是真正送出的內容，而不是組裝前的中間結構。 */
-  #recordRequest(model: Model<Api>, kind: 'turn' | 'compaction', body: unknown, reasoning: unknown): number {
-    const { trace, budget } = this.gateway, { session, role, challenge } = this.scope;
+  #recordRequest(model: Model<Api>, kind: 'turn' | 'compaction', body: unknown, reasoning: unknown, queueWaitMs: number | undefined): number {
+    const { trace } = this.gateway, { session, role, challenge } = this.scope;
     if (typeof body !== 'string') throw new Refused('request body cannot be recorded');
     const payload = JSON.parse(body) as Record<string, unknown>;
     const stored: Record<string, unknown> = {};
@@ -205,14 +261,14 @@ class SessionStream {
       payload: stored,
       // 與同一會話上一個同類請求相比：沿用幾則、新增哪些、哪些不再送出（壓縮後最明顯）。
       ...(kind === 'turn' ? { context: { messages: ids.length, added: ids.flatMap((id, i) => this.#previous.includes(id) ? [] : [i]), removed: this.#previous.filter(id => !ids.includes(id)).map(id => ({ $blob: id })) } } : {}),
-      budgetBefore: budget.remaining()
+      budgetBefore: this.#budget.remaining(), ...(queueWaitMs !== undefined ? { queueWaitMs } : {})
     });
     if (kind === 'turn') this.#previous = ids;
     this.scope.onRequest(n, Array.isArray(messages) ? messages : []);
     return n;
   }
 
-  #recordResponse(request: number | undefined, kind: string, message: AssistantMessage, facts: { startedAt: number; status?: number; firstTokenMs?: number; timeout?: string; usage?: TokenUsage }): void {
+  #recordResponse(request: number | undefined, kind: string, message: AssistantMessage, facts: { startedAt: number; status?: number; firstTokenMs?: number; timeout?: string; usage?: TokenUsage; queueWaitMs?: number }): void {
     const { session, role } = this.scope;
     const failed = message.stopReason === 'error' || message.stopReason === 'aborted';
     const texts = message.content.flatMap(part => part.type === 'text' ? [part.text] : []);
@@ -221,8 +277,9 @@ class SessionStream {
     this.gateway.trace.event('model.response', {
       request: request ?? null, ...(request === undefined ? { sent: false } : {}), session, role, kind,
       text: texts.join(''), reasoning: reasoning.length ? reasoning.join('\n') : null, toolCalls: calls,
-      finishReason: message.stopReason, usage: facts.usage ?? 'unavailable', latencyMs: Date.now() - facts.startedAt,
-      firstTokenMs: facts.firstTokenMs ?? null, httpStatus: facts.status ?? null,
+      // 牆鐘回跳時不記負值。
+      finishReason: message.stopReason, usage: facts.usage ?? 'unavailable', latencyMs: Math.max(0, Date.now() - facts.startedAt),
+      firstTokenMs: facts.firstTokenMs ?? null, httpStatus: facts.status ?? null, ...(facts.queueWaitMs !== undefined ? { queueWaitMs: facts.queueWaitMs } : {}),
       ...(failed ? { error: message.errorMessage ?? null } : {}), ...(facts.timeout ? { timeout: facts.timeout } : {}),
       ...(message.stopReason === 'aborted' ? { cancelled: true } : {})
     });

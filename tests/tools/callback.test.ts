@@ -5,7 +5,7 @@ import { CallbackManager } from '../../apps/launcher/src/callback-tools.js';
 import { RemoteHttpOastBackend } from '../../apps/launcher/src/callback/remote-backend.js';
 import { CallbackRefused, MAX_CALLBACKS_CREATED_PER_SESSION, MAX_CALLBACKS_PER_SESSION, type CallbackBackend, type RawCallbackEvent } from '../../apps/launcher/src/callback/types.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
-import { listenHttp, realTempDir } from '../helpers/net.js';
+import { listenHttp, localCallbackBackend, realTempDir } from '../helpers/net.js';
 
 
 // Callback hardening and reclaim (V17-P3). Engineering hardening of the passive callback manager (synthetic data only, loopback
@@ -250,5 +250,93 @@ describe('B: split active/cumulative callback quotas with reservations', () => {
     expect(snap.cleanupUnknown).toBe(true);
     expect(snap.channels).toHaveLength(1);
     expect(snap.channels[0]!.open).toBe(true);
+  });
+});
+
+describe('C: unpolledChannels peeks inbound events read-only, before any poll merged them', () => {
+  const localAllowed = { policy: 'allowed' as const, backend: 'local-listener' as const, bindHost: '127.0.0.1', advertiseHost: '127.0.0.1' };
+  const urlOf = (created: { url?: string }): string => {
+    if (!created.url) throw new Error('expected an http channel url');
+    return created.url;
+  };
+  /** One inbound request to a loopback channel; resolves after the listener answered, hence after it recorded the event. */
+  const inbound = (url: string) => fetch(url, { method: 'POST', body: 'synthetic-inbound' });
+
+  it('reports channels with inbound events before any poll and after an empty poll, and stops once events were read', async () => {
+    const manager = new CallbackManager({ config: localAllowed, backend: localCallbackBackend(temp) });
+    const binding = { run: 'r', challengeId: 'c', sessionID: 's', callbacksDir: await tempDir('cb-unpolled-') };
+    const owner = { challengeId: 'c', sessionID: 's' };
+    const a = await manager.create(binding, { protocol: 'http' });
+    const b = await manager.create(binding, { protocol: 'http' });
+    const pristine = manager.snapshot();
+    expect(manager.unpolledChannels(owner)).toEqual([]);
+
+    // poll 前：同步 peek 看得到入站事件，snapshot() 仍只在 poll／close 合併。
+    await inbound(urlOf(a));
+    expect(manager.unpolledChannels(owner)).toEqual([{ channel: a.channel, protocol: 'http', totalEvents: 1 }]);
+    expect(manager.snapshot()).toEqual(pristine);
+
+    // 空 poll 不算讀過：之後才入站的事件仍會提醒。
+    expect(await manager.poll(binding, { channel: b.channel }, signal())).toMatchObject({ events: [], totalEvents: 0 });
+    await inbound(urlOf(b));
+    expect(manager.unpolledChannels(owner)).toEqual([
+      { channel: a.channel, protocol: 'http', totalEvents: 1 },
+      { channel: b.channel, protocol: 'http', totalEvents: 1 }
+    ]);
+    expect(manager.snapshot()).toEqual(pristine);
+
+    // 讀到事件後不再重送，之後又有新事件也一樣。
+    expect(await manager.poll(binding, { channel: a.channel }, signal())).toMatchObject({ totalEvents: 1, events: [{ id: 1 }] });
+    await inbound(urlOf(a));
+    expect(manager.unpolledChannels(owner)).toEqual([{ channel: b.channel, protocol: 'http', totalEvents: 1 }]);
+    expect(manager.snapshot().channels.map(c => [c.channel, c.totalEvents])).toEqual([[a.channel, 1], [b.channel, 0]]);
+  });
+
+  it('never reports channels of another challenge or session', async () => {
+    const dir = await tempDir('cb-unpolled-isolation-');
+    const manager = new CallbackManager({ config: localAllowed, backend: localCallbackBackend(temp) });
+    const bind = (challengeId: string, sessionID: string) => ({ run: 'r', challengeId, sessionID, callbacksDir: join(dir, sessionID) });
+    const mine = await manager.create(bind('c', 's'), { protocol: 'http' });
+    const otherSession = await manager.create(bind('c', 't'), { protocol: 'http' });
+    const otherChallenge = await manager.create(bind('d', 's'), { protocol: 'http' });
+    for (const channel of [mine, otherSession, otherChallenge]) await inbound(urlOf(channel));
+    const only = (channel: { channel: string }) => [{ channel: channel.channel, protocol: 'http', totalEvents: 1 }];
+    expect(manager.unpolledChannels({ challengeId: 'c', sessionID: 's' })).toEqual(only(mine));
+    expect(manager.unpolledChannels({ challengeId: 'c', sessionID: 't' })).toEqual(only(otherSession));
+    expect(manager.unpolledChannels({ challengeId: 'd', sessionID: 's' })).toEqual(only(otherChallenge));
+    expect(manager.unpolledChannels({ challengeId: 'd', sessionID: 'u' })).toEqual([]);
+    expect(manager.snapshot().channels.map(c => c.totalEvents)).toEqual([0, 0, 0]);
+  });
+
+  it('falls back to merged counters when the backend has no synchronous peek, without polling it', async () => {
+    const stats: Record<string, { totalEvents: number; droppedEvents: number }> = {
+      'tok-a': { totalEvents: 2, droppedEvents: 0 }, 'tok-b': { totalEvents: 1, droppedEvents: 0 }
+    };
+    const stat = (token: string) => stats[token] ?? { totalEvents: 0, droppedEvents: 0 };
+    let polls = 0, created = 0;
+    const backend: CallbackBackend = {
+      async createChannel() { return { token: created++ === 0 ? 'tok-a' : 'tok-b', host: '127.0.0.1', port: 1 }; },
+      async pollChannel(input) { polls++; return { events: [], nextCursor: input.cursor, ...stat(input.token), closed: false }; },
+      async closeChannel(token) { return stat(token); },
+      async closeAll() { return { cleanupUnknown: false }; }
+    };
+    const manager = new CallbackManager({ config: { policy: 'allowed', backend: 'remote-http-oast', endpointUrl: 'http://127.0.0.1:9' }, backend });
+    const binding = { run: 'r', challengeId: 'c', sessionID: 's', callbacksDir: await tempDir('cb-unpolled-remote-') };
+    const owner = { challengeId: 'c', sessionID: 's' };
+    const a = await manager.create(binding, { protocol: 'http' });
+    const b = await manager.create(binding, { protocol: 'http' });
+    const remote: CallbackBackend = new RemoteHttpOastBackend({ endpointUrl: 'http://127.0.0.1:9' });
+    expect(remote.peekChannelStat).toBeUndefined();
+
+    // 遠端後端沒有 peek：沒合併過的計數就是 0，且不得為了查詢而輪詢。
+    expect(manager.unpolledChannels(owner)).toEqual([]);
+    expect(polls).toBe(0);
+
+    // 已輪詢讀過的通道不再提醒；關閉時才合併到計數、且從未輪詢的通道仍可提醒補讀。
+    expect(await manager.poll(binding, { channel: b.channel }, signal())).toMatchObject({ totalEvents: 1 });
+    expect(await manager.close(binding, { channel: a.channel })).toMatchObject({ closed: true, totalEvents: 2 });
+    expect(manager.unpolledChannels(owner)).toEqual([{ channel: a.channel, protocol: 'http', totalEvents: 2 }]);
+    expect(polls).toBe(1);
+    expect(manager.snapshot().channels.map(c => [c.channel, c.totalEvents, c.open])).toEqual([[a.channel, 2, false], [b.channel, 1, true]]);
   });
 });

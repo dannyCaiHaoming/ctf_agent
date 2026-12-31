@@ -26,7 +26,8 @@ export interface PreparedRun {
   /** 跨 run 經驗檔。 */
   experiencePath: string;
   secrets: string[]; callbackToken?: string; pi: LoadedPiConfig; deployment: DeploymentSettings; challenges: PreparedChallenge[];
-  prompts: { solver: string; verifier: string }; skillRoot: string;
+  /** `branch` 只在啟用分支時載入。 */
+  prompts: { solver: string; branch?: string; verifier: string }; skillRoot: string;
   toolImage?: { image: string; id: string; summary?: string; mounts: Mount[]; env?: Record<string, string> };
   revision: { commit: string; dirty: boolean };
 }
@@ -55,7 +56,7 @@ function assertDeployment(profile: ReleaseProfile, deployment: DeploymentSetting
   if (!options.toolImage && options.allowHostJobs !== true) throw new Blocked('job isolation requires a tool image (--tool-image); pass --allow-host-jobs to run jobs on the host explicitly');
 }
 
-async function loadPrompts(productDir: string, secrets: readonly string[]) {
+async function loadPrompts(productDir: string, secrets: readonly string[], branches: boolean) {
   const read = async (file: string) => {
     const text = await readFile(join(productDir, file), 'utf8').catch(() => { throw new Blocked(`product asset missing: ${file}`); });
     if (secrets.some(s => text.includes(s))) throw new Blocked(`control credential found in product asset ${file}`);
@@ -68,10 +69,14 @@ async function loadPrompts(productDir: string, secrets: readonly string[]) {
   }
   validateSkillRouteRules(skills);
   const shared = await read('AGENTS.md'), role = async (name: string) => { const text = await read(`agents/${name}.md`); return parseFrontmatter(text)?.body ?? text; };
+  const skillSection = `# 可用 Skill\n\n以 \`skill\` 工具讀取。\n\n${skillIndex(skills)}`;
+  const assemble = (...parts: string[]) => parts.map(s => s.trim()).join('\n\n');
   return {
     skillRoot,
-    solver: [shared, await role('solver'), `# 可用 Skill\n\n以 \`skill\` 工具讀取。\n\n${skillIndex(skills)}`].map(s => s.trim()).join('\n\n'),
-    verifier: [shared, await role('verifier')].map(s => s.trim()).join('\n\n')
+    solver: assemble(shared, await role('solver'), skillSection),
+    // 分支關閉時不讀 branch.md，自訂產品目錄與既有設定照常可用。
+    ...(branches ? { branch: assemble(shared, await role('branch'), skillSection) } : {}),
+    verifier: assemble(shared, await role('verifier'))
   };
 }
 
@@ -122,7 +127,7 @@ export async function prepare(options: LaunchOptions, profile: ReleaseProfile): 
     await writeFile(at('evidence/run-prep-rejection.json'), JSON.stringify({ reason, at: new Date().toISOString() }, null, 2), { flag: 'wx' });
     throw cause instanceof Blocked ? new Blocked(reason.replace(/^blocked_configuration: /, '')) : cause;
   }
-  const { skillRoot, ...prompts } = await loadPrompts(productDir, secrets);
+  const { skillRoot, ...prompts } = await loadPrompts(productDir, secrets, profile.budget.solverMaxBranches > 0);
   const toolImage = await prepareToolImage(options, challenges, at('state'), at('evidence'));
   return {
     runId, runDir, engineDir: at('engine'), evidenceDir: at('evidence'), stateDir: at('state'), experiencePath, secrets, ...(callbackToken ? { callbackToken } : {}),

@@ -28,6 +28,8 @@ export class Candidates {
   readonly packages = new CandidatePackages(this.publications);
   readonly results = new VerificationResults();
   readonly #verifications = new Map<string, Verification>();
+  /** 同題各分支私有的 HTTP 擷取快取（resource → bytes）；只供提交來源查詢，不開給模型。 */
+  readonly #captures = new Map<string, ReadonlyMap<string, Buffer>[]>();
 
   constructor(private readonly run: string, private readonly completions: CompletionRequests, private readonly judges: Readonly<Record<string, CompletionJudge>>) {}
 
@@ -90,8 +92,13 @@ export class Candidates {
     return { ...summary, currentAvailability };
   }
 
+  /** 分支各自擷取 HTTP；登記後一起納入同題提交的來源查詢，之後新增的回應也算。 */
+  captureSource(challenge: string, bodies: ReadonlyMap<string, Buffer>): void {
+    this.#captures.set(challenge, [...this.#captures.get(challenge) ?? [], bodies]);
+  }
+
   /**
-   * 向宿主綁定的裁判提交固定候選。`active` 在每次 await 後重查 run 是否仍可提交；`httpBodies` 用來標記候選是否出現在宿主擷取的回應裡。
+   * 向宿主綁定的裁判提交固定候選。`active` 在每次 await 後重查 run 是否仍可提交；`httpBodies`（提交者的）與已登記的分支擷取用來標記候選是否出現在宿主擷取的回應裡。
    */
   async complete(args: { challenge: string; version: string; result?: string }, active: () => void, signal: AbortSignal, httpBodies: ReadonlyMap<string, Buffer>) {
     let facts: CandidateBoundaryFacts | undefined;
@@ -108,7 +115,8 @@ export class Candidates {
       if (!bytes.equals(again)) throw new WorkspaceRefused('fixed candidate changed');
       facts = await this.packages.candidateBoundary(this.run, args.challenge, args.version, active);
       return again;
-    }, active, signal, candidate => [...httpBodies].filter(([, body]) => body.includes(candidate)).map(([resource]) => resource));
+    }, active, signal, candidate => [httpBodies, ...this.#captures.get(args.challenge) ?? []]
+      .flatMap(bodies => [...bodies].filter(([, body]) => body.includes(candidate)).map(([resource]) => resource)));
     if (record.state !== 'confirmed' || record.rejection !== 'wrong_answer' || !facts) return record;
     const warnings = candidateBoundaryWarnings(facts);
     if (facts.fullSourceRange && facts.sourceKind === 'http' && !warnings.length) warnings.push(`rejected candidate used the full ${facts.sourceSize}B HTTP capture — check whether an inner slice should be extracted instead`);
