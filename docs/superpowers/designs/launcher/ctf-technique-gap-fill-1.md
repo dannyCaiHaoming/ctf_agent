@@ -26,7 +26,7 @@ test_refs:
   - tests/agent/skill-routing.test.ts
   - tests/agent/limits.test.ts
 created_at: "2026-12-31T10:40:00+09:00"
-updated_at: "2026-12-31T10:40:00+09:00"
+updated_at: "2026-12-31T14:30:00+09:00"
 implementation: done
 verification: passed
 ---
@@ -77,18 +77,18 @@ verification: passed
 當前 HEAD（`063714d2`）與工作區覆蓋率報告（`npx tsx scripts/coverage.ts ctf-technique-coverage`）顯示三項具體缺口仍存在：
 
 - **結構化覆蓋率計數**：`ctf-technique-coverage.json` 共 34 主題，目前知識可操作 17/34（50%）、有路由 15/34（44%）、三層齊全 9/34（26%）；題目加權 17/25 道中，知識全可操作 13 道、三層齊全 4 道。目標三葉現況：
-  - `generic-callback-exfil-and-flag-enum`：`knowledge: 1, tool: 1, routing: []`，指向 `post-rce-and-host-boundary.md`（4,540 bytes）。歷史三次真實 run 結構化紀錄顯示 `ctf_callback_create` 次數 ≥ 1、`ctf_callback_poll` 次數 = 0（通道已有事件但未讀取），且模型在取得原語後轉向本機工作區搜尋遠端旗標。
+  - `generic-callback-exfil-and-flag-enum`：`knowledge: 1, tool: 1, routing: []`，指向 `post-rce-and-host-boundary.md`（4,540 bytes）。歷史三次真實 run 結構化紀錄顯示 `ctf_callback_create` 次數 ≥ 1、`ctf_callback_poll` 次數 = 0（通道已有事件但未讀取），且模型在取得原語後轉向本機工作區搜尋遠端旗標；當時 commit（`306b25e1`／`063714d2`）僅能確認 callback 可用狀態文字，明確輪詢提示在 `01bced96`（本輪 dirty 樹）才可確認，不能解讀為已見提示仍未輪詢。
   - `generic-race-condition-exploit`：`knowledge: 1, tool: 0, routing: []`，在 `challengeHints` 權重為 3（`c08`、`c14`、`c20`），僅指向 `auth-jwt-and-access.md` 內的單行判別列與簡短並發說明。
   - `jvm-file-write-to-rce`：`knowledge: 1, tool: 1, routing: []`，指向 `file-upload-and-path.md` 的「任意檔案寫入 → 執行匯點」簡表，缺少 JVM 惰性載入、靜態初始化一次性與類別快取的具體升級判別。
 - **宿主實碼落點**：
-  - `apps/launcher/src/solve.ts:102` 僅在開場任務訊息附單行文字：「`若建立 callback channel，觸發目標後記得呼叫 ctf_callback_poll 收取事件。`」；`peekTurnEnd`（`solve.ts:855-890`）沒有任何 callback 事件狀態檢查。
+  - 設計時工作樹／後續 `01bced96` 的 `apps/launcher/src/solve.ts` 開場任務訊息附單行提示（`solve.ts:102`）；`peekTurnEnd`（`solve.ts:855-890`）無 callback 事件狀態檢查（`063714d2` 之前 commit 僅有 callback 可用狀態文字）。
   - `apps/launcher/src/skill-routing.ts:447-540` 的 `extractScanObservations` 未列入 `ctf_callback_create`，且 `SKILL_ROUTE_RULES`（`skill-routing.ts:137-203`）沒有對應上述三葉的規則。
   - `apps/launcher/src/callback-tools.ts:39-47, 367, 439, 459, 475` 的 `ChannelRecord.totalEvents` 僅在 `poll()`、`close()` 或 `closeAll()` 時才向後端合併；雖然 `LocalPassiveCallbackBackend`（`apps/launcher/src/callback/local-backend.ts:112`）在事件抵達當下即遞增 `channel.totalEventsSeen`，但 `CallbackManager` 並未提供在 `poll()` 之前查閱未輪詢通道事件數的介面。
 
 ### 2. 引入來源
 
 - `baf9af81`（`refactor/minimal-product-agent`）：建立單行程 launcher、callback 工具與基礎 `solve.ts`。
-- `306b25e1`（`feat(launcher): stabilize skill routing, add exploration audit, and implement CTF compaction`）：引入 `apps/launcher/src/skill-routing.ts`（`SKILL_ROUTE_RULES`、`extractScanObservations`）與 `solve.ts:102` 的單行 callback 提示句，以及 `peekTurnEnd`/`commitTurnEnd` 統一通道。
+- `306b25e1`（`feat(launcher): stabilize skill routing, add exploration audit, and implement CTF compaction`）：引入 `apps/launcher/src/skill-routing.ts`（`SKILL_ROUTE_RULES`、`extractScanObservations`）、`peekTurnEnd`/`commitTurnEnd` 統一通道，以及 callback 可用狀態文字；明確的 `ctf_callback_poll` 開場提示在 `01bced96`（本輪 dirty 樹）才可確認，先前 commit 未有該句。
 - `93585d77`（`docs(product): expand web exploit primitives from 2026 CVE writeups`）：新增 `post-rce-and-host-boundary.md`（4.5 KB）與擴充 `file-upload-and-path.md`、`auth-jwt-and-access.md`。
 - `acb9acd7`：修正壓縮重注空間與超長 Skill 延後機制，但未新增路由規則或 callback 狀態提醒。
 - 工作區未提交的 `scripts/coverage.ts` 與 `tests/manual/ctf-technique-coverage.json` 首次將技法覆蓋量化，揭露此三葉缺口。
@@ -101,26 +101,26 @@ verification: passed
 
 ### 4. 前提現況與變化
 
-- **開場提示前提已失效**：三次真實 run 中，模型皆呼叫了 `ctf_callback_create` 並產生入站事件，卻全程 `ctf_callback_poll = 0`；長對話與壓縮更稀釋開場單行提示的可見度。
+- **開場文字與可用狀態的遵循效果未證實**：歷史三次真實 run 中模型建立通道並產生入站事件卻全程 `ctf_callback_poll = 0`，但當時 commit 僅能確認 callback 可用狀態文字、無明確輪詢提示可考，未提交期間先後不可考，不能解讀為「已見提示仍未輪詢」；明確的 `ctf_callback_poll` 開場提示在 `01bced96`（本輪 dirty 樹）才可確認，本輪雖有明確開場提示仍在結尾空輪詢一次且全程零事件；長對話與壓縮也會稀釋開場單行提示的可見度。
 - **依賴模型主動讀 Skill 的前提不足**：`post-rce-and-host-boundary.md`、`auth-jwt-and-access.md` 並發段與 `file-upload-and-path.md` 寫入匯點段均未配置對應指紋路由（或僅涵蓋傳統 `WEB-INF`/`ClassLoader`），且 `file-upload-and-path.md` 已達 13,100 bytes，直接塞入 4–6 KB 會逼近 20,480 bytes 硬上限並提高壓縮時被丟棄機率。
 - **僅靠 `snapshot()` 偵測未輪詢的前提不成立**：實碼確認 `CallbackManager.snapshot()` 刻意鎖定「僅於 poll/close 合併」（由 `tests/tools/callback-static.test.ts:502` 守護），因此在 `poll` 發生前 `snapshot()` 的 `totalEvents` 必為 `0`，無法作為 `turn_end` 提醒的資料來源。
 
 ### 5. 補丁史
 
-- `306b25e1` 在 `solve.ts` 加入開場單行 callback 提示與 `turn_end` 合併框架；`93585d77` 補入靜態參考段落。兩者皆未針對「已建通道未輪詢」建立運行期訊號，亦未為此三項技法補齊指紋路由。過去修補沒有在 callback 輪詢路徑疊加補丁。
+- `306b25e1` 在 `solve.ts` 加入 callback 可用狀態與 `turn_end` 合併框架（明確輪詢提示在 `01bced96` 可確認）；`93585d77` 補入靜態參考段落。兩者皆未針對「已建通道未輪詢」建立運行期訊號，亦未為此三項技法補齊指紋路由。過去修補沒有在 callback 輪詢路徑疊加補丁。
 
 ### 6. 替代方案比較
 
 | 方案 | 做法 | 優點 | 缺點／風險 | 測試代價 | 結論 |
 | --- | --- | --- | --- | --- | --- |
-| A. 僅加提示詞 | 只擴充 `solver.md` 或 `solve.ts` 開場文字，不加路由與宿主提醒 | 改動最小、零程式碼風險 | 既有 `solve.ts:102` 單行提示已在三次真實 run 失效；壓縮後易稀釋；且不解決 `ctf-technique-coverage.json` 的路由缺口 | 低 | **棄用**：已證實不足 |
+| A. 僅加提示詞 | 只擴充 `solver.md` 或 `solve.ts` 開場文字，不加路由與宿主提醒 | 改動最小、零程式碼風險 | 歷史三次真實 run 均未輪詢（當時無明確輪詢提示可考），單靠提示詞的遵循效果未證實（本輪雖有明確開場提示，仍只在結尾空輪詢一次且零事件）；壓縮後易稀釋；且不解決 `ctf-technique-coverage.json` 的路由缺口 | 低 | **棄用**：僅靠提示詞的遵循效果未證實，且無法承接未輪詢／隱藏事件；保留開場提示作初始認知 |
 | B. 知識＋路由＋宿主最小單次提醒（選定） | 補齊三份通用參考（A 擴充既有檔，B／C 拆為獨立 4–6 KB 參考檔）＋三條指紋路由＋於 `CallbackManager` 新增唯讀 `unpolledChannels()` 並在 `solve.ts` `turn_end` 送出至多一次提醒 | 三層互補：路由於建通道／遇指紋時前置提供方法；宿主提醒在入站事件實際發生且尚未輪詢時兜底；不改工具契約、不改配額、不破壞 `snapshot()` 契約 | 涉及敏感 B 級檔案，須前後審計；對 `remote-http-oast` 後端不發起隱藏網路請求故不觸發宿主即時提醒 | 中（單元＋agent 整合測試） | **採用** |
 | C. 宿主自動代為 poll 並注入事件內容 | 宿主在 `turn_end` 自動呼叫 `pollChannel` 並把事件內容塞進模型上下文 | 模型無需呼叫 `ctf_callback_poll` | 違反架構不變量（宿主替模型作工具決策、把不可信遠端 bytes 直接注入宿主訊息通道、干擾游標與 body 落盤語義） | 高 | **棄用**：破壞安全與職責邊界 |
 | D. 同時新增 HTTP/2 單封包工具 | 另開 A 級工具擴充 `http-tools.ts` | 可將 `generic-race-condition-exploit.tool` 升為 1 | 屬 A 級邊界變更，超出本次離線工程授權與「不新增工具」約束 | 極高 | **棄用**：列為 Non-Goal |
 
 **選定方案殘留情境**（即使完全照做，原問題仍可能發生之邊界）：
 1. 使用 `remote-http-oast` 遠端後端時，宿主不在 `turn_end` 發起隱藏網路查詢，因此無法預知遠端 `totalEvents > 0`，僅依賴路由規則與參考檔引導。
-2. 若該題在 `ctf_callback_create` 前已達 `MAX_REFERENCES_PER_CHALLENGE = 3`，路由規則會記為 `retrieval.defer (challenge_limit)`，此時僅由宿主單次提醒承接。
+2. 若該題在 `ctf_callback_create` 前已達 `MAX_REFERENCES_PER_CHALLENGE = 3`，路由規則會記為 `retrieval.defer (challenge_limit)`；此時**僅在該通道實際收到入站事件（`totalEvents > 0`）且尚未成功輪詢讀取時**，才由宿主單次提醒承接。零事件、後端無同步可讀計數或提醒未曝露時，不保證動態通知。
 3. 宿主提醒屬中性提示且只送一次，若模型讀到提醒後仍選擇忽略、或目標僅有極短的 HTTP/2 單封包競態窗口而無法靠 `ctf_http_batch`（HTTP/1.1）重疊，仍屬模型能力或工具邊界問題，需靠後續真實 run 驗證。
 
 ### 根源類別
@@ -346,7 +346,7 @@ case 'ctf_callback_create': {
 
 #### 為何需要宿主端提醒
 
-1. **靜態提示已證實不足**：`apps/launcher/src/solve.ts:102` 已存在開場提示句「若建立 callback channel，觸發目標後記得呼叫 `ctf_callback_poll` 收取事件」，三次真實 run 仍在建立通道後出現 `ctf_callback_poll = 0`。
+1. **靜態提示的遵循效果未證實**：`solve.ts:102` 現行有開場提示句；歷史三次真實 run 建立通道後出現 `ctf_callback_poll = 0`，但當時 commit 未必有明確輪詢提示；本輪雖有明確提示仍只在結尾空輪詢一次且零事件，不能以歷史 run 宣稱提示已證實失效；故仍需宿主依實際入站事件兜底。
 2. **路由無法覆蓋所有執行期情境**：若 `MAX_REFERENCES_PER_CHALLENGE = 3` 在開通道前已耗盡、參考檔在長對話中被壓縮淡化、或模型讀完參考檔後因錯誤回應誤以為未觸發，仍需要一個依宿主實際入站計數觸發的事實提醒。
 3. **宿主擁有即時權威狀態**：對於 `local-listener`，事件抵達宿主監聽埠當下 `LocalPassiveCallbackBackend` 便已知 `totalEventsSeen > 0`；在 `turn_end` 通知一次僅耗約 150–250 bytes，成本極低且不改變模型工具權限。
 
@@ -539,4 +539,11 @@ case 'ctf_callback_create': {
 - **實作後獨立審計**：GLM 5.4（thinking max，使用者指定；未經首選審計；主控同為 GLM 5.4 且曾修改設計條文，屬作者衝突限制）結論 **APPROVE**，零阻塞。非阻塞：`oob-exfil-clue` 含不可達的 `ctf_callback_poll` 字面；`oob-exfil-clue` 單訊號即觸發且優先序高，列為真實 run 觀察項；`jvm-write-sink` 含非 JVM sink（跨語言意圖）；`auth-jwt-and-access.md` frontmatter 仍提競態；越過末端的空輪詢視為已讀。
 - **覆蓋率**：CTF 技法矩陣知識可操作 17→20、有路由 15→18、三層齊全 9→11（分母 34）；基準已上調。
 - **未驗證**：提醒超過 6 個通道的截斷分支無測試；真實模型收到參考檔與提醒後是否輪詢，需另取授權的真實 run。
+
+## 真實 run 觀察（2026-12-31）
+
+- **觀察對象與記帳邊界**：`eval-fileury-20261231-gapfill-10m`（`run_311a489e-04d0-4c7e-8d0a-baac88714a28`，10 分鐘／3M observable tokens）為短預算未解（`deadline_exceeded` 600.247 秒，0 提交／0 驗證，無 provider／engine 硬故障；詳見 [2026-12-31 Fileury 缺口補齊 10 分鐘 Run 分析](../../analysis/2026-12-31-fileury-gapfill-10m-run-analysis.md)）。`run.start` 實記 `41d1121f...`（`dirty: true`），與批次報告所記 `063714d2`＋未提交存在版本記帳缺口（`063714d2..41d1121f` 僅 docs 變更，程式碼基準仍為 `063714d2`，未提交工作樹無法還原），不得作特定 commit 之修復驗收。
+- **知識路由曝露**：`jvm-file-write-exec`（`file-write-to-exec`）與兩份既有 Java 參考（`deserialization-and-chains`、`cve-java-jvm`）於早期送達（`retrieval.inject`，0:17–1:19，共 3 份）；`callback-exfil-and-flag-enum` 因建通道（1:56）前已滿每題 3 份上限而記為 `retrieval.defer`（`challenge_limit`；全輪共 3 次延後，記 P2 觀察候選），模型未手動呼叫 `skill` 工具補讀。
+- **Callback 與未輪詢提醒**：通道於 1:56.397 建立（`returnPath=unknown`，未做最小連通探針），唯一 poll 於 8:55.317（結尾階段）完成，全程 `totalEvents=0`、`droppedEvents=0`、`staticServes=0`。宿主未輪詢提醒條件（`totalEvents > 0`）從未成立，屬**未曝露**，既不能宣告提醒有效或失效，亦不能據此判定 callback 基礎設施故障。
+- **結論邊界與停點**：本輪屬短預算（< 30 分鐘）單 run（n=1），不做能力歸因、不填 A 碼，不宣稱解題收益或原缺陷已修復；Claude Opus 5.6 首選審計因供應商 `safety_refusal` 未完成，使用者 2026-12-31 明示改派 MiniMax M4 High（表外指定、未經首選審計；曾實作 gapfill 第一輪，作者限制已註記；本次審計範圍僅未解復盤、Step 0 決議與收口文件，不重審原 gapfill-1 實作驗收；初審 NEEDS CORRECTION〔B1–B3〕，阻塞項修正後差異確認 APPROVE，不得宣稱首選審計通過）；Step 0 已完成（Codex GPT 6.3 Astra High 唯讀）：兩葉均建議保留現行執行期機制、暫不立產品修正案，僅校正設計文件之滿額兜底範圍與歷史來源描述。不得據本輪調高上限、加單題提示或解鎖新 run。
 
