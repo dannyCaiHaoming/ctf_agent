@@ -9,11 +9,11 @@
 import { expect, it } from 'vitest';
 import { coverage, dangling, loadMatrix } from '../../scripts/coverage.js';
 
-/** 2026-12-30 首次評分、2026-12-31 第二批缺口補齊（認證流程、業務邏輯、資訊洩露與競態對帳）後上調的結果；只允許往上調。 */
+/** 2026-12-30 首次評分；2026-12-31 第二批缺口補齊與工具缺口第一輪（反序列化離線工具，tool: 0→1）後上調；只允許往上調。 */
 const BASELINE = {
-  'web-coverage': { topics: 31, challenges: 25, knowledgeActionable: 21, knowledgeMentioned: 28, routed: 17, tooled: 28, fullyCovered: 13, challengeKnowledge: 21, challengeFull: 6 },
-  'web-coverage-patt': { topics: 59, challenges: 25, knowledgeActionable: 30, knowledgeMentioned: 44, routed: 20, tooled: 55, fullyCovered: 17, challengeKnowledge: 21, challengeFull: 7 },
-  'ctf-technique-coverage': { topics: 34, challenges: 25, knowledgeActionable: 21, knowledgeMentioned: 29, routed: 19, tooled: 27, fullyCovered: 12, challengeKnowledge: 17, challengeFull: 5 },
+  'web-coverage': { topics: 31, challenges: 25, knowledgeActionable: 21, knowledgeMentioned: 28, routed: 17, tooled: 29, fullyCovered: 14, challengeKnowledge: 21, challengeFull: 14 },
+  'web-coverage-patt': { topics: 59, challenges: 25, knowledgeActionable: 30, knowledgeMentioned: 44, routed: 20, tooled: 56, fullyCovered: 18, challengeKnowledge: 21, challengeFull: 15 },
+  'ctf-technique-coverage': { topics: 34, challenges: 25, knowledgeActionable: 21, knowledgeMentioned: 29, routed: 19, tooled: 31, fullyCovered: 16, challengeKnowledge: 17, challengeFull: 13 },
   'cve-component-coverage': { topics: 145, challenges: 0, knowledgeActionable: 26, knowledgeMentioned: 27, routed: 12, tooled: 145, fullyCovered: 12, challengeKnowledge: 0, challengeFull: 0 }
 };
 const SOURCES: Record<string, string[]> = { 'web-coverage': ['portswigger', 'extra'], 'web-coverage-patt': ['payloadsallthethings'], 'ctf-technique-coverage': ['curated'], 'cve-component-coverage': ['vulhub'] };

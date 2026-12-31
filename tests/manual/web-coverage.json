@@ -327,7 +327,7 @@
       "id": "insecure-deserialization",
       "source": "extra",
       "knowledge": 2,
-      "tool": 0,
+      "tool": 1,
       "routing": [
         "java-filtered-deser-chains",
         "php-unserialize"
@@ -335,7 +335,7 @@
       "files": [
         "web-exploitation/references/deserialization-and-chains.md"
       ],
-      "note": "知識完整；映像無 ysoserial／phpggc 等產生器"
+      "note": "知識完整；映像已備齊離線工具 ysoserial／marshalsec／serialization-dumper／phpggc（工具容器 --network none，僅離線產生與檢視）"
     }
   ],
   "challengeHints": {

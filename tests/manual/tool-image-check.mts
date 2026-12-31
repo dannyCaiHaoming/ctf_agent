@@ -6,7 +6,7 @@
 // The cross-architecture busybox service (linux/arm64 on a non-arm64 host) runs only with --include-emulated-service and
 // working binfmt; otherwise it is recorded as skipped. Any failed check sets a non-zero exit code.
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -391,6 +391,72 @@ print('OK')
   checks.q6_python_web_libs_ok = ok(pyWeb) && pyWeb.stdout.trim() === 'ok';
 }
 
+/** The four offline deserialization tools, driven only with harmless synthetic input and relative file names in the work dir. */
+async function q7DeserTools() {
+  const read = await job(s1, ['cat', TOOL_INVENTORY_PATH]);
+  const inv = ok(read) ? JSON.parse(read.stdout) as {
+    summary?: string; usage?: Record<string, string>; tools?: Array<{ entry?: string; status?: string }>;
+  } : null;
+  const entries = ['ysoserial', 'marshalsec', 'serialization-dumper', 'phpggc'];
+  const installed = Array.isArray(inv?.tools) ? inv.tools.filter(t => entries.includes(t.entry ?? '') && t.status === 'installed').map(t => t.entry) : [];
+  checks.q7_inventory_deser_installed = installed.length === entries.length && typeof inv?.usage?.deser_tools === 'string'
+    && (inv?.summary?.length ?? 0) > 0 && (inv?.summary?.length ?? 0) < 1500;
+
+  // ysoserial writes the payload to stdout; the synthetic URL is never resolved because nothing deserializes the stream.
+  const yso = await job(s1, sh('ysoserial URLDNS http://127.0.0.1.invalid > urldns.ser'));
+  const ser = ok(yso) ? readFileSync(join(s1.workDir, 'urldns.ser')) : Buffer.alloc(0);
+  const magic = Buffer.from([0xac, 0xed, 0x00, 0x05]);
+  const ysoserialOk = ok(yso) && ser.length > 4 && ser.subarray(0, 4).equals(magic);
+  checks.q7_ysoserial_urldns = ysoserialOk;
+
+  // SerializationDumper v1.14: -r reads raw bytes, -b rebuilds a dump into a stream (-f reads hex-ascii and is unused here).
+  const dump = await job(s1, sh('serialization-dumper -r urldns.ser > urldns.dump'));
+  const dumpText = ok(dump) ? readFileSync(join(s1.workDir, 'urldns.dump'), 'utf8') : '';
+  const rebuild = await job(s1, sh('serialization-dumper -b urldns.dump urldns-rebuilt.ser'));
+  const rebuilt = ok(rebuild) ? readFileSync(join(s1.workDir, 'urldns-rebuilt.ser')) : Buffer.alloc(0);
+  const redump = await job(s1, sh('serialization-dumper -r urldns-rebuilt.ser > urldns-rebuilt.dump'));
+  const redumpText = ok(redump) ? readFileSync(join(s1.workDir, 'urldns-rebuilt.dump'), 'utf8') : '';
+  const roundTrip = {
+    dump_has_stream_magic: dumpText.includes('STREAM_MAGIC'),
+    dump_has_url_class: dumpText.includes('java.net.URL'),
+    rebuilt_starts_with_magic: rebuilt.subarray(0, 4).equals(magic),
+    redump_identical: dumpText.length > 0 && redumpText === dumpText,
+    // Observation only: the design keeps byte equality out of the pass criteria.
+    rebuilt_sha256_equals_original: rebuilt.length > 0 && createHash('sha256').update(rebuilt).digest('hex') === createHash('sha256').update(ser).digest('hex')
+  };
+  results.q7_serialization_dumper = roundTrip;
+  checks.q7_serialization_dumper_roundtrip = ok(dump) && ok(rebuild) && ok(redump) && roundTrip.dump_has_stream_magic
+    && roundTrip.dump_has_url_class && roundTrip.rebuilt_starts_with_magic && roundTrip.redump_identical;
+
+  // marshalsec entry classes and gadget types as measured upstream: Jackson emits a JSON array (no `@type`), Hessian emits bytes.
+  // Both fail silently on JDK 21 (Security Manager), so a non-empty payload also proves the JDK 8 wrapper ran.
+  const jackson = await job(s1, sh(`marshalsec Jackson SpringPropertyPathFactory http://127.0.0.1.invalid/x > jackson.json && python3 -c 'import json; json.load(open("jackson.json")); print("json-ok")'`));
+  const jacksonText = ok(jackson) ? readFileSync(join(s1.workDir, 'jackson.json'), 'utf8') : '';
+  const hessian = await job(s1, sh('marshalsec Hessian Rome http://127.0.0.1.invalid/x > hessian.bin'));
+  const hessianBytes = ok(hessian) ? readFileSync(join(s1.workDir, 'hessian.bin')) : Buffer.alloc(0);
+  const marshalsecOk = ok(jackson) && jackson.stdout.includes('json-ok') && jacksonText.includes('PropertyPathFactoryBean')
+    && ok(hessian) && hessianBytes.length > 0;
+  results.q7_marshalsec = { jackson_bytes: jacksonText.length, hessian_bytes: hessianBytes.length };
+  checks.q7_marshalsec_offline = marshalsecOk;
+
+  // phpggc: the wrapper passes -d phar.readonly=0, without which the PHAR build exits non-zero.
+  const list = await job(s1, sh('phpggc -l > phpggc-list.txt'));
+  const chains = ok(list) ? readFileSync(join(s1.workDir, 'phpggc-list.txt'), 'utf8').split('\n').filter(l => l.includes('/')).length : 0;
+  const chain = await job(s1, sh('phpggc Monolog/RCE1 system id > chain.txt'));
+  const chainText = ok(chain) ? readFileSync(join(s1.workDir, 'chain.txt'), 'utf8').trim() : '';
+  const phar = await job(s1, sh('phpggc -p phar -o test.phar Monolog/RCE1 system id'));
+  const pharBytes = ok(phar) ? readFileSync(join(s1.workDir, 'test.phar')) : Buffer.alloc(0);
+  const pharValid = await job(s1, sh(`php -r 'new Phar("test.phar"); echo "phar-ok";'`));
+  results.q7_phpggc = { chains_listed: chains, chain_bytes: chainText.length, phar_bytes: pharBytes.length };
+  checks.q7_phpggc_text_and_phar = ok(list) && chains > 20 && ok(chain) && /^(O|a):/.test(chainText)
+    && ok(phar) && pharBytes.length > 0 && ok(pharValid) && pharValid.stdout.includes('phar-ok');
+
+  // The image default stays OpenJDK 21; both generators default to the JDK 8 path and only produce output there.
+  const jdkDefault = await job(s1, sh('java -version 2>&1 | head -n 1'));
+  const wrapperJdk = await job(s1, sh('grep -l "java-8-openjdk-amd64/bin/java" /usr/local/bin/ysoserial /usr/local/bin/marshalsec | wc -l'));
+  checks.q7_jdk_default_unchanged = /version "21\./.test(jdkDefault.stdout) && wrapperJdk.stdout.trim() === '2' && ysoserialOk && marshalsecOk;
+}
+
 try {
   const cold = [await startContainer(s1), await startContainer(s2)];
   const unameJob = await job(s1, ['uname', '-m']);
@@ -405,6 +471,7 @@ try {
   await q4Service();
   await q5();
   await q6WebLayer();
+  await q7DeserTools();
   // End of run: the launcher cancels every job and removes every session container.
   await jobs.cancelAll();
   await tool.removeAll();

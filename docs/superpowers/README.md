@@ -14,6 +14,8 @@
 | 批次實驗與提交守門（A＋D） | [設計與實作結果](designs/launcher/batched-experiments-and-submission-guards.md) |
 | Probes 並發修復與壓縮保真／配速加固 | [設計](designs/launcher/probes-and-compaction-hardening.md) |
 | Solver 分支並發與多 probe 一律並行 | [設計與離線實作結果](designs/launcher/solver-branch-concurrency-and-always-parallel-probes.md) |
+| CTF 技法覆蓋缺口補齊（兩輪） | [第一輪](designs/launcher/ctf-technique-gap-fill-1.md)、[第二輪](designs/launcher/ctf-technique-gap-fill-2.md)、[能力覆蓋率現況](../capability-coverage.md) |
+| 工具映像缺口補齊（反序列化工具） | [設計與實作結果](designs/launcher/tool-gap-fill-1.md) |
 | 修改程式或測試 | [TypeScript 準則](../development/typescript-guidelines.md) |
 | 接續工作或核對流程決策 | [當前交接](handoff.md)、[工作流設計](designs/workflow/multi-model-dev-workflow.md) |
 | 接手未解批次 | [做題手冊](../multi-model-solving-workflow.md)的模式 C、[診斷手冊](../unsolved-challenge-diagnosis-playbook.md) |

@@ -11,21 +11,21 @@
       "group": "java",
       "source": "curated",
       "knowledge": 2,
-      "tool": 0,
+      "tool": 1,
       "routing": [
         "java-filtered-deser-chains"
       ],
       "files": [
         "web-exploitation/references/deserialization-and-chains.md"
       ],
-      "note": "CC／CB／JDK 鏈有段落；映像無 ysoserial"
+      "note": "CC／CB／JDK 鏈有段落；映像已備齊 ysoserial（離線產生，wrapper 預設 JDK 8）"
     },
     {
       "id": "java-nonstandard-serializers",
       "group": "java",
       "source": "curated",
       "knowledge": 2,
-      "tool": 0,
+      "tool": 1,
       "routing": [
         "java-filtered-deser-chains"
       ],
@@ -33,21 +33,21 @@
         "web-exploitation/references/deserialization-and-chains.md",
         "web-cve-playbook/references/cve-java-jvm.md"
       ],
-      "note": "Fastjson／Jackson／SnakeYAML／Hessian；Fury／Kryo／XStream 僅點名"
+      "note": "Fastjson／Jackson／SnakeYAML／Hessian；Fury／Kryo／XStream 僅點名；marshalsec 可離線產生 Hessian／Hessian2／Kryo／XStream／Jackson／SnakeYAML 等（無 Fastjson 入口）"
     },
     {
       "id": "java-filtered-deser-secondary-primitives",
       "group": "java",
       "source": "curated",
       "knowledge": 2,
-      "tool": 0,
+      "tool": 1,
       "routing": [
         "java-filtered-deser-chains"
       ],
       "files": [
         "web-exploitation/references/deserialization-and-chains.md"
       ],
-      "note": "次級反序列化與 classpath 原語盤點有段落；缺「本機驗證後立即打目標」節奏規則"
+      "note": "次級反序列化與 classpath 原語盤點有段落；缺「本機驗證後立即打目標」節奏規則；serialization-dumper 可離線檢視與重建串流，ysoserial 可產次級反序列化內層 bytes"
     },
     {
       "id": "java-jndi-jdbc-multistage",
@@ -62,7 +62,8 @@
       "files": [
         "web-cve-playbook/references/cve-java-jvm.md",
         "web-exploitation/references/deserialization-and-chains.md"
-      ]
+      ],
+      "note": "多段 JNDI／LDAP／RMI 需目標連入動態監聽伺服器，超出 --network none 工具容器與宿主靜態 ctf_callback_create 的邊界（tool: 0）；marshalsec 僅作離線序列化產生"
     },
     {
       "id": "java-expression-injection",
@@ -169,14 +170,14 @@
       "group": "php",
       "source": "curated",
       "knowledge": 2,
-      "tool": 0,
+      "tool": 1,
       "routing": [
         "php-unserialize"
       ],
       "files": [
         "web-exploitation/references/deserialization-and-chains.md"
       ],
-      "note": "無 phpggc"
+      "note": "phpggc 可離線產生 POP 鏈與 PHAR（wrapper 帶 phar.readonly=0）"
     },
     {
       "id": "php-cve-chains",

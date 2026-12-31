@@ -46,6 +46,10 @@ TOOLS = [
     ('web', 'mvn', ['mvn', '--version']),
     ('web', 'cfr', ['cfr', '--version']),
     ('web', 'jadx', ['jadx', '--version']),
+    ('web', 'ysoserial', ['ysoserial', '--version']),
+    ('web', 'marshalsec', ['marshalsec', '--version']),
+    ('web', 'serialization-dumper', ['serialization-dumper', '--version']),
+    ('web', 'phpggc', ['phpggc', '--version']),
     ('crypto', 'python3: sympy, gmpy2, z3', [PY, '-c', 'import sympy, gmpy2, z3; print(sympy.__version__)']),
     ('crypto', 'python3: Crypto (pycryptodome)', [PY, '-c', 'import Crypto; print(Crypto.__version__)']),
     ('crypto', 'gp', ['gp', '--version-short']),
@@ -89,6 +93,10 @@ USAGE = {
     'qemu_user': ('qemu_user_emulators lists optional non-x86 user-mode emulators. available: the entry passed a strict '
                   '--version probe, nothing more. bundled_sysroot: null, because only the x86_64 and i386 cross sysroots '
                   'are preinstalled. runtime_verified: false, because running or debugging a foreign program was not checked.'),
+    'deser_tools': ('Offline payload generators in --network none container: `ysoserial` and `marshalsec` default to '
+                    'JDK 8 (override via YSOSERIAL_JAVA/MARSHALSEC_JAVA); `marshalsec` is for offline serialization '
+                    'only (no inbound LDAP/RMI listener). `serialization-dumper` inspects/rebuilds Java streams. '
+                    '`phpggc` enables phar.readonly=0 for `-p phar`. Write outputs to work/ and send via ctf_http_request body_path.'),
 }
 # The optional summary line is added only while the whole summary stays under this many UTF-16 code units (JS `.length`).
 SUMMARY_LIMIT = 1500
@@ -155,9 +163,11 @@ def compact_summary(tools, java_homes, qemu_user_emulators=()):
     java_ver = re.search(r'"([^"]+)"', installed.get('java', ''))
     java_str = java_ver.group(1) if java_ver else ('yes' if 'java' in installed else 'none')
     homes_str = ', '.join(f'{v}={p}' for v, p in java_homes.items()) or 'none'
-    java_tools = ', '.join(k for k in ('mvn', 'cfr', 'jadx') if k in installed) or 'none'
+    java_tools = ', '.join(k for k in ('mvn', 'cfr', 'jadx', 'ysoserial', 'marshalsec', 'serialization-dumper') if k in installed) or 'none'
     php_m = re.search(r'PHP\s+([^\s]+)', installed.get('php', ''))
     php_str = php_m.group(1) if php_m else ('installed' if 'php' in installed else 'missing')
+    if 'phpggc' in installed:
+        php_str += ' (phpggc)'
     node_str = installed.get('node', 'missing') if 'node' in installed else 'missing'
     npm_str = f"npm {short_ver('npm')}" if 'npm' in installed else 'npm missing'
     py_items = []

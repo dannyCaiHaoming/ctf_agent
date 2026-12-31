@@ -77,8 +77,8 @@ const ARCHES = ['aarch64', 'arm', 'mips', 'mipsel', 'riscv64'];
 const absent = (...entries: string[]): World => Object.fromEntries(entries.map(e => [e, { raises: 'missing' as const }]));
 const OPTIONAL_PREFIX = 'Optional qemu-user (no bundled sysroot, unverified): ';
 const FIVE_LINES = [
-  `Java: default=21.0.9; homes=[21=${JDK21}]; tools=[mvn, cfr, jadx]`,
-  'Web runtimes: php=8.3.6; node=v22.1.0 (npm 10.2.3); python=[requests, bs4, lxml; pyjwt, itsdangerous, pyyaml, msgpack, protobuf, cryptography; sympy, gmpy2, z3; Crypto (pycryptodome)]',
+  `Java: default=21.0.9; homes=[21=${JDK21}]; tools=[mvn, cfr, jadx, ysoserial, marshalsec, serialization-dumper]`,
+  'Web runtimes: php=8.3.6 (phpggc); node=v22.1.0 (npm 10.2.3); python=[requests, bs4, lxml; pyjwt, itsdangerous, pyyaml, msgpack, protobuf, cryptography; sympy, gmpy2, z3; Crypto (pycryptodome)]',
   'CLI/files: git, sqlite3, rg, openssl, jq, file, xxd, curl, socat, 7z',
   'Compiled/other: gcc, g++, go, rustc, cargo | r2, gdb-multiarch, qemu-x86_64, qemu-i386, python3: pwntools, binwalk, exiftool, foremost, steghide, apktool',
   'Not installed: ghidra, dex2jar, smali, sagemath'
@@ -110,7 +110,8 @@ emit([attempt(lambda: inv.probe(['git', '--version'])), attempt(lambda: inv.prob
     const shape = py<{ tools: string[]; needsBuild: string[]; optional: [string, string, string[]][]; immutable: boolean }>(`
 emit({'tools': [t[1] for t in inv.TOOLS], 'needsBuild': [t[1] for t in inv.NEEDS_BUILD],
       'optional': inv.OPTIONAL_QEMU_USER_EMULATORS, 'immutable': isinstance(inv.OPTIONAL_QEMU_USER_EMULATORS, tuple)})`);
-    expect(shape.tools).toHaveLength(49);
+    expect(shape.tools).toHaveLength(53);
+    expect(shape.tools).toEqual(expect.arrayContaining(['ysoserial', 'marshalsec', 'serialization-dumper', 'phpggc']));
     expect(shape.tools).toEqual(expect.arrayContaining(['qemu-x86_64', 'qemu-i386']));
     expect(shape.needsBuild).toEqual(['ghidra', 'dex2jar', 'smali', 'sagemath']);
     expect(shape.immutable).toBe(true);
@@ -129,14 +130,16 @@ emit({'tools': [t[1] for t in inv.TOOLS], 'needsBuild': [t[1] for t in inv.NEEDS
       debug: 'qemu-x86_64 -g <port> ... with gdb-multiarch',
       sysroots: { x86_64: '/usr/x86_64-linux-gnu', i386: '/usr/i686-linux-gnu' }
     });
-    const { qemu_user: qemuUser, ...usage } = inventory.usage;
+    const { qemu_user: qemuUser, deser_tools: deserTools, ...usage } = inventory.usage;
     expect(usage).toEqual({
       java_versions: 'Default java/javac is listed in java; use <java_homes[ver]>/bin/javac|java or `--release 8|17` to match target bytecode.',
       java_decompile: 'Decompile .class/.jar with `cfr <jar> --outputdir work/<dir>` or `jadx -d work/<dir> <jar>` inside work/.',
       maven_offline: 'When /opt/ctf-deps/maven and global Maven settings.xml are mounted, run `mvn -o`; otherwise pass classpath jars with `javac -cp`.'
     });
     for (const layer of ['available', 'bundled_sysroot: null', 'runtime_verified: false']) expect(qemuUser).toContain(layer);
-    expect(inventory.tools).toHaveLength(53);
+    // 邊界詞：JDK 8 預設、僅離線、不得起監聽、phar.readonly=0、輸出經宿主 ctf_http_request 送出。
+    for (const word of ['JDK 8', 'offline', 'no inbound LDAP/RMI listener', 'phar.readonly=0', 'ctf_http_request']) expect(deserTools).toContain(word);
+    expect(inventory.tools).toHaveLength(57);
     expect(inventory.tools.filter(t => EMULATORS.includes(t.entry))).toEqual([]);
     expect(inventory.qemu_user_emulators).toEqual(EMULATORS.map((entry, i) => ({
       arch: ARCHES[i], entry, available: true, version: `${entry} version 8.2.2`, bundled_sysroot: null, runtime_verified: false
@@ -266,6 +269,21 @@ emit([inv.compact_summary([], {}), inv.compact_summary([], {}, rows)])`);
     }
   });
 
+  // 四個反序列化工具任一缺失時，必須降級成 missing 並從能力行掉出來，而不是讓摘要宣稱它可用。
+  it.each([
+    ['ysoserial', 'tools=[mvn, cfr, jadx, marshalsec, serialization-dumper]', 'php=8.3.6 (phpggc)'],
+    ['marshalsec', 'tools=[mvn, cfr, jadx, ysoserial, serialization-dumper]', 'php=8.3.6 (phpggc)'],
+    ['serialization-dumper', 'tools=[mvn, cfr, jadx, ysoserial, marshalsec]', 'php=8.3.6 (phpggc)'],
+    ['phpggc', 'tools=[mvn, cfr, jadx, ysoserial, marshalsec, serialization-dumper]', 'php=8.3.6;']
+  ])('degrades when %s is missing', (entry, javaTools, php) => {
+    const inventory = collect(absent(entry));
+    expect(inventory.tools.filter(t => t.status === 'missing').map(t => t.entry)).toEqual([entry]);
+    const lines = inventory.summary.split('\n');
+    expect(lines[0]).toContain(javaTools);
+    expect(lines[1]).toContain(php);
+    expect(lines[4]).toBe(`Not installed: ${entry}, ghidra, dex2jar, smali, sagemath`);
+  });
+
   const LINE = `\n${OPTIONAL_PREFIX}${EMULATORS.join(', ')}`;
   /** 用 JDK 路徑把五行摘要補到剛好 `units` 個 UTF-16 code unit。 */
   const paddedHome = (world: World, units: number, astral = 0): Record<string, string> => {
@@ -358,11 +376,11 @@ describe('formatToolSummary on generated inventories', () => {
 
   it('accepts an image built before the new fields existed', () => {
     const { qemu_user_emulators: _emulators, usage, ...rest } = collect(absent(...EMULATORS));
-    const { qemu_user: _qemuUser, ...oldUsage } = usage;
+    const { qemu_user: _qemuUser, deser_tools: _deserTools, ...oldUsage } = usage;
     const old = { ...rest, usage: oldUsage };
-    expect(JSON.stringify(old)).not.toMatch(/qemu_user/);
+    expect(JSON.stringify(old)).not.toMatch(/qemu_user|deser_tools/);
     expect(formatToolSummary(old, mounts)).toBe(`${FIVE_LINES}\n${NOTE}`);
     const { summary: _summary, ...older } = old;
-    expect(formatToolSummary(older)).toBe('Tool image ready: general(13), compile(5), web(7), crypto(3), misc(7), pwn-reverse(13), mobile(1)');
+    expect(formatToolSummary(older)).toBe('Tool image ready: general(13), compile(5), web(11), crypto(3), misc(7), pwn-reverse(13), mobile(1)');
   });
 });
