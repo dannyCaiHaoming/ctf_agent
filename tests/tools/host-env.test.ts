@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Blocked } from '../../apps/launcher/src/blocked.js';
+import { safeUnpackInContainer } from '../../apps/launcher/src/dep-prefetch.js';
 import { assertHostJobsAllowed, resolveHostEnvironment, windowsContainerPath } from '../../apps/launcher/src/host-env.js';
 import { JobManager, JobRefused, ToolContainers, type JobBinding } from '../../apps/launcher/src/job-tools.js';
 import { parseCliArgs, parseLaunchArgs } from '../../apps/launcher/src/launch.js';
@@ -70,7 +71,7 @@ describe('host environment profiles', () => {
     expect(mac).toMatchObject({ docker: '/opt/docker', containerPlatform: 'linux/arm64', containerUser: '0:0' });
     expect(mac.containerPlatformArgs()).toEqual(['--platform', 'linux/arm64']);
     expect(resolveHostEnvironment('mac-docker', { platform: 'darwin', arch: 'arm64', env: { CTF_CONTAINER_PLATFORM: '', CTF_CONTAINER_USER: '' }, uid: 501, gid: 20 }))
-      .toMatchObject({ containerPlatform: undefined, containerUser: undefined });
+      .toMatchObject({ containerPlatform: undefined, containerUser: '501:20' });
     expect(() => resolveHostEnvironment('mac-docker', { platform: 'darwin', arch: 'arm64', env: { CTF_CONTAINER_PLATFORM: 'linux;rm -rf /' } })).toThrow(/CTF_CONTAINER_PLATFORM/);
     expect(() => resolveHostEnvironment('mac-docker', { platform: 'darwin', arch: 'arm64', env: { CTF_CONTAINER_USER: 'root' } })).toThrow(/CTF_CONTAINER_USER/);
     expect(() => resolveHostEnvironment('unknown-env', { platform: 'darwin', arch: 'arm64', env: {} })).toThrow(/unknown host environment/);
@@ -111,6 +112,21 @@ describe('host environment 接到容器與 job', () => {
       '-v', 'C:\\Users\\demo\\run\\published:/ctf-host/c/Users/demo/run/published:ro',
       '-v', 'C:\\Users\\demo\\run\\callbacks:/ctf-host/c/Users/demo/run/callbacks:ro'
     ]));
+  });
+
+  it('CTF_CONTAINER_USER 空字串視為未設定：job 容器與解壓容器仍帶 profile 預設的 --user', async () => {
+    // uid:gid 刻意不同於測試行程：呼叫端缺值時會退回行程自身的值，兩者相同就分辨不出走了哪條路。
+    const cases = [
+      { user: '4242:4343', hostEnv: resolveHostEnvironment('mac-docker', { platform: 'darwin', arch: 'arm64', env: { CTF_CONTAINER_USER: '' }, uid: 4242, gid: 4343 }) },
+      { user: '1000:1000', hostEnv: resolveHostEnvironment('windows-native', { platform: 'win32', arch: 'x64', env: { CTF_CONTAINER_USER: '  ' } }) }
+    ];
+    const docker = fakeDocker(temp);
+    for (const [index, { hostEnv }] of cases.entries()) {
+      await new ToolContainers({ image: 'img', prefix: 'ctf-user', docker: docker.bin, hostEnv }).container(binding(`u${index}`));
+      await safeUnpackInContainer({ archivePath: join(root, 'a.tar.gz'), destDir: join(root, `unpacked-${index}`), image: 'img', docker: docker.bin, hostEnv });
+    }
+    const users = docker.calls().filter(argv => argv[0] === 'run').map(argv => argv.includes('--user') ? argv[argv.indexOf('--user') + 1] : undefined);
+    expect(users).toEqual(cases.flatMap(({ user }) => [user, user]));
   });
 
   it('JobManager 在容器模式使用容器路徑，Windows 原生拒絕 host job', async () => {

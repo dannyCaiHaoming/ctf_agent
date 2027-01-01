@@ -15,6 +15,7 @@
 | Probes 並發修復與壓縮保真／配速加固 | [設計](designs/launcher/probes-and-compaction-hardening.md) |
 | Solver 分支並發與多 probe 一律並行 | [設計與離線實作結果](designs/launcher/solver-branch-concurrency-and-always-parallel-probes.md) |
 | 跨題批次執行與單題 Run 生命週期隔離 | [設計與離線實作結果](designs/launcher/independent-challenge-runs.md) |
+| 宿主環境 Adapter（mac-docker／windows-cage／windows-native） | [設計與審計紀錄](designs/launcher/host-environment-adapter.md) |
 | CTF 技法覆蓋缺口補齊（兩輪） | [第一輪](designs/launcher/ctf-technique-gap-fill-1.md)、[第二輪](designs/launcher/ctf-technique-gap-fill-2.md)、[能力覆蓋率現況](../capability-coverage.md) |
 | 工具映像缺口補齊（反序列化工具） | [設計與實作結果](designs/launcher/tool-gap-fill-1.md) |
 | 修改程式或測試 | [TypeScript 準則](../development/typescript-guidelines.md) |

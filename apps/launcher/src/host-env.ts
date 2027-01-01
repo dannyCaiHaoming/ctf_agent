@@ -52,7 +52,7 @@ export class HostEnvironment {
     readonly pathStyle: HostPathStyle
   ) {}
 
-  /** `docker run` 用的平台參數；Apple Silicon 跑 amd64 工具映像、Windows 原生預設都靠它。 */
+  /** `docker run` 的平台參數；各 profile 預設都不指定，只有設了 `CTF_CONTAINER_PLATFORM` 才帶 `--platform`。 */
   containerPlatformArgs(): readonly string[] {
     return this.containerPlatform ? ['--platform', this.containerPlatform] : [];
   }
@@ -95,10 +95,9 @@ function parsePlatformOverride(env: NodeJS.ProcessEnv, fallback: string | undefi
 }
 
 function parseUserOverride(env: NodeJS.ProcessEnv, fallback: string | undefined): string | undefined {
-  const raw = env.CTF_CONTAINER_USER;
-  if (raw === undefined) return fallback;
-  const value = raw.trim();
-  if (!value) return undefined;
+  // 空字串視為未設定：若回傳 undefined，各呼叫端會各自回退（有的取不到行程 uid 就省略 --user），權限語義會偏離 profile 預設。
+  const value = env.CTF_CONTAINER_USER?.trim();
+  if (!value) return fallback;
   if (!/^\d+:\d+$/.test(value)) throw new Blocked('invalid CTF_CONTAINER_USER: expected uid:gid');
   return value;
 }

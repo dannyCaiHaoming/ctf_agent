@@ -50,15 +50,16 @@ npx tsx apps/launcher/src/launch.ts --profile <release-profile.json> --tool-imag
 
 ### 宿主環境
 
-以 `--host-env <profile>` 或環境變數 `CTF_HOST_ENV` 選擇宿主環境；省略時 `auto` 依 `process.platform` 決定（darwin→`mac-docker`、linux→`linux-docker`、win32→`windows-native`）。`windows-cage` 是 Windows+cage 內 Linux 環境的 profile（等價 POSIX/Linux 規則），與 `linux-docker` 只差名稱。
+以 `--host-env <profile>` 或環境變數 `CTF_HOST_ENV` 選擇宿主環境；省略時 `auto` 依 `process.platform` 決定（darwin→`mac-docker`、linux→`linux-docker`、win32→`windows-native`）。`windows-cage` 是 Windows+cage 內 Linux 環境的 profile（等價 POSIX/Linux 規則），與 `linux-docker` 只差名稱，尚未在實際 cage 內驗證。`windows-native` 是預留 profile，尚未在真實 Windows 上驗證。
 
 | profile | 適用環境 | 容器平台參數 | 路徑與 host job |
 |---|---|---|---|
 | `mac-docker` | macOS + Docker Desktop | 不指定（Docker Desktop 依本地映像架構原生或模擬執行） | POSIX；支援 host job |
-| `linux-docker`／`windows-cage` | Linux（含 Windows+cage） | 不指定 | POSIX；支援 host job |
-| `windows-native` | Windows 原生 + Docker Desktop | 不指定 | 宿主路徑映射到容器 `/ctf-host/…`；不支援 `--allow-host-jobs`，須用 `--tool-image` |
+| `linux-docker`／`windows-cage` | Linux；Windows+cage（尚未在實際 cage 內驗證） | 不指定 | POSIX；支援 host job |
+| `windows-native` | Windows 原生 + Docker Desktop（預留，尚未在真實 Windows 驗證） | 不指定 | 宿主路徑映射到容器 `/ctf-host/…`；不支援 `--allow-host-jobs`，須用 `--tool-image` |
 
-- `CTF_DOCKER` 可覆寫 docker 執行檔；`CTF_CONTAINER_PLATFORM` 覆寫容器平台（例如 `linux/amd64`；空字串表示不指定）；`CTF_CONTAINER_USER` 覆寫容器 `--user`（空字串表示交給映像預設）。
+- `CTF_DOCKER` 可覆寫 docker 執行檔；`CTF_CONTAINER_PLATFORM` 覆寫容器平台（例如 `linux/amd64`；空字串表示不指定）；`CTF_CONTAINER_USER` 覆寫容器 `--user`（空字串視為未設定，沿用 profile 預設，不省略 `--user`；預設為宿主 uid:gid，取不到時用 `1000:1000`，`windows-native` 固定 `1000:1000`）。
+- Windows 原生另有差異：`O_NOFOLLOW` 在 Windows 不生效，因此不提供同等的開檔防符號連結替換保護（開檔前的 lstat／realpath 檢查仍在，artifact 快照在讀取後另有複查）；0600／0700 權限模式也不等同 Windows ACL。
 - Apple Silicon 建置目前 x86_64-only 的 Dockerfile 時要指定平台：`docker build --platform linux/amd64 -t ctf-tool-image:dev docker/tool-image`；若已有 arm64 本地映像，執行時不需要 `--platform`。
 - 建議使用 `.nvmrc` 的 Node 24；Node 26 也能通過 `npm run check`，但以 `npx tsx` 直接執行時可能多印 tsx 的 deprecation warning。
 
