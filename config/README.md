@@ -15,7 +15,7 @@
 | `experience.save` | `true` 時在收尾把去敏筆記存入跨 run 經驗檔；預設 `false` |
 | `deployment` | `mode`（`local-docker`／`remote-competition`）與 callback 接收端；省略時為 `local-docker`、callback 關閉 |
 
-`budget` 由整個 run 的所有會話共用（分支只另有時間上限，沒有自己的呼叫、token、job 或 hop 配額）：
+`budget` 由整個 run 的所有會話共用（分支只另有時間上限，沒有自己的呼叫、token、job 或 hop 配額）。一個 run 只有一題；批次中這些值是整批總額，見[批次的靜態分配](#批次的靜態分配)：
 
 | 欄位 | 說明 |
 |---|---|
@@ -30,7 +30,7 @@
 | `solverMaxBranches` | 同時在途的分支求解者上限（0–5，預設 0＝不提供 `ctf_solver_branch_run`，也不自動派發），自動與手動派發共用名額。分支在背景與 lead 同時跑，完成後以訊息把回報送給 lead；回報截止（run deadline 減去驗證保留與 lead 收斂時間）到了就中止 |
 | `solverBranchHttpMode` | 分支對目標的 HTTP：`readonly`（預設，只有 `GET`／`HEAD`／`OPTIONS` 且無主體）或 `shared`（全部方法，需 `solverMaxBranches > 0`）。`shared` 時自動派發的分支可能在 lead 讀任何材料前就送出非唯讀請求 |
 | `solverBranchAutoStart` | `true`（預設，只在 `solverMaxBranches > 0` 時有效）：每題開始時由宿主在背景派出通用調查分支（數量取 `solverMaxBranches` 與可用角度數的較小者），lead 不等它們；回報以訊息送達（每則含說明最多 16 KiB）。`false`：只由 lead 自行呼叫 `ctf_solver_branch_run` |
-| `maxConcurrentModelRequests` | 整個 run 同時在途的模型請求上限（1–16），多題共用。省略時：啟用分支以 `min(16, solverMaxBranches + 2)` 排隊（容得下一題的 lead、全部分支與 verifier），未啟用不限 |
+| `maxConcurrentModelRequests` | 一個 run 同時在途的模型請求上限（1–16）；批次按並發名額均分。省略時：啟用分支以 `min(16, solverMaxBranches + 2)` 排隊（容得下一題的 lead、全部分支與 verifier），未啟用不限 |
 
 `maxObservableTokens` 是軟上限：請求准入時只預留輸出上限，input（不含快取讀寫）在結算時才計入。超限後拒絕後續准入；超額上界是當時在途請求的未快取 input 總和，同時在途的會話越多，超額可能越大。供應商沒回報用量時，已計的 token 只是下界，實際超額可能更高。
 
@@ -38,11 +38,32 @@
 
 - 每題同時在途的 job 上限 8，分支最多占 6，其餘 2 個由 lead 與 verifier 共用。分支占滿 6 個時：lead 沒有在途 job，verifier 可開 2 個；lead 占 1 個，verifier 只剩 1 個；lead 占 2 個，verifier 會被拒（`challenge job limit`）。每題在途的目標 HTTP 請求上限 8，分支最多占 6，其餘留給 lead。
 - 分支沒有子上限，跑得久的分支持續消耗共用的模型請求、token、job 與 hop。模型呼叫或 token 共用上限用盡會以 `budget_exceeded` 停止整個 run；job 用盡只拒絕新 job（其他工具仍可用），hop 用盡只拒絕新 HTTP hop，都不會停止 run。token 上限小時尤其要注意：每個在途請求先按輸出上限預留 token，多個會話同時在途時預留相加，可能提早以 `budget_exceeded` 停止。
-- 模型名額是整個 run 共用，預設值不隨題數增加。多題同時跑時，一題的 lead 可能排在別題分支的請求之後。
+- 模型名額由本 run 的 lead、分支與 verifier 共用。批次中每個 run 只用自己的份額，不跨題排隊。
 - lead 與分支擷取的 HTTP 回應（每次最多 4 MiB）整題保留在宿主記憶體，供發布與提交來源紀錄使用。`maxHttpHops` 調得很大前，先估算宿主記憶體。
 - 要以牆鐘作為唯一硬限制的評測，需把 `maxObservableTokens`、`maxSteps`、`maxToolJobs`、`maxHttpHops` 設得很大。這等於關閉 token 保護，真實 run 前須有使用者當次的明確授權。
 
 供應商沒回報用量時記為 `unavailable`，此時 token 上限只能以已知部分計算；請求次數與時間上限仍然有效。
+
+callback 與連線：
+
+- 本機 callback 的 HTTP 與全部 TCP 通道合計最多同時接受 16 條連線，單題與批次都適用。
+- 遠端接收端的建立請求送出後，回應非 2xx、逾時、斷線或無法解析，就記為結果未知：名額不退還，該 run 最後記 `failed`（`code: 1`），單題也一樣。關閉無法確認時相同。
+
+## 批次的靜態分配
+
+批次（`--batch`）在任何題目開始前，依題數 N、有效並發 C（`min(N, --concurrency)`，省略時為 N）算好每題的份額。均分時餘數給清單前面的題；分配不足就整批拒絕，被拒絕或提早結束的題目仍占原份額。
+
+| 額度 | 分法 |
+|---|---|
+| `maxSteps`、`maxObservableTokens`、`maxToolJobs`、`maxHttpHops` | 按 N 均分，任一小於 N 就拒絕。程式介面可用 `allocations` 逐題指定：涵蓋全部題目、四項都是正整數、各項總和不超過原值 |
+| 時間（`wallClockMs`，或不超過它的 `--deadline-ms`） | 波數 W = ⌈N／C⌉，每題窗口為 ⌊時間／W⌋ 毫秒，短於 1000 就拒絕。窗口固定，前面早結束不讓給後面 |
+| 模型在途名額（`maxConcurrentModelRequests` 或啟用分支時的推導值） | 按並發名額均分，小於 C 就拒絕；原本不限就不限 |
+| `httpRatePerSecond`、`httpBurst` | 每個 origin 按「任一波內共用它的最多題數」均分，`httpBurst` 小於該數就拒絕。後面波次沿用同一份名額時從 0 個 token 起算 |
+| HTTP 在途 | 一般請求每題照舊（8，其中分支 6）。啟用 `allowHttpBodyPacing` 時 C 最多 2，整批合計仍是 2 |
+| callback 的 active、created、連線數 | 按 N 均分（每題 active 最多 8、created 最多 64），任一份額為 0 就拒絕，所以啟用 callback 時最多 16 題。本機固定埠只能在 C=1 使用 |
+| 預取累積上限（lockfile、crate、POM、文字掃描、Maven、runtime） | 按 N 均分；某類份額為 0 就略過該類（`batch_allocation_zero`）。單件上限不分 |
+
+其他欄位（單次請求時限、重試次數、續行次數、分支數等）各題照原值。預取累積上限按接受的內容位元組計，下載失敗、校驗不符或重試已接收的部分不退還，單題也一樣。
 
 範例：`release-profile.example.json`（預設，極小預算）與四個評估分檔 `eval-smoke`、`eval-standard`、`eval-current`、`eval-long`。
 

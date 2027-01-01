@@ -198,6 +198,11 @@ export interface HttpOperation {
   onHop?: (event: 'started' | 'responded' | 'refused', detail?: { address: string; port: number }, origin?: string) => void;
   /** Reserves a hop just before request creation. Returns a refusal code or a callback to undo an unused reservation. */
   admitHop?: (origin?: string) => string | (() => void);
+  /**
+   * Called exactly once before `request` settles: `true` when every created request has closed and every started write
+   * has ended, `false` when that could not be confirmed. The host releases its in-flight slot only on `true`.
+   */
+  onCleanup?: (confirmed: boolean) => void;
 }
 
 interface AuthorizedOrigin {
@@ -236,8 +241,15 @@ export function createHttpTools(options: HttpToolOptions) {
 
   async function request(args: Record<string, unknown>, operation: HttpOperation) {
     // One deadline covers parsing, DNS, all hops, response reads and persistence.
-    const timeoutMs = parseTimeout(args.timeout_ms);
-    if (!operation || !Number.isFinite(operation.deadline)) throw new HttpRefused('operation');
+    let timeoutMs: number;
+    try {
+      timeoutMs = parseTimeout(args.timeout_ms);
+      if (!operation || !Number.isFinite(operation.deadline)) throw new HttpRefused('operation');
+    } catch (error) {
+      // Refused before anything was created: nothing is left to clean up.
+      operation?.onCleanup?.(true);
+      throw error;
+    }
     const deadline = Math.min(Date.now() + timeoutMs, operation.deadline);
     let reason: HttpRefused | undefined;
     /** The hop whose request exists and has no response yet; only its transport error can be a refused connection. */
@@ -247,6 +259,8 @@ export function createHttpTools(options: HttpToolOptions) {
     // A pre-aborted signal may reject before the first await; keep it handled in every path.
     void stopped.catch(() => {});
     const requests = new Map<ClientRequest, Promise<void>>();
+    /** Paced body writers that have not ended yet; they write to a request after `send` returns. */
+    const writers: Promise<void>[] = [];
     const lifetime = new AbortController();
     let persistence: ReturnType<typeof finish> | undefined;
     const stop = (code: 'cancelled' | 'timeout') => {
@@ -303,6 +317,7 @@ export function createHttpTools(options: HttpToolOptions) {
           pending = send({
             url: current, method: currentMethod, headers: currentHeaders, body: currentBody, address, jar: options.jar,
             useCookies, allowInsecureTls: entry.allowInsecureTls, ...(bodyPacing ? { bodyPacing } : {}), signal: lifetime.signal,
+            onWriter: writer => { writers.push(writer); },
             onRequest: req => {
               started = true;
               requests.set(req, new Promise<void>(done => req.once('close', done)));
@@ -364,9 +379,11 @@ export function createHttpTools(options: HttpToolOptions) {
       // A stalled filesystem or close event must not turn cancellation into an unbounded wait.
       // Unknown cleanup is terminal but NOT proof of resource release; host keeps its reservation.
       for (const req of requests.keys()) req.destroy();
-      const cleanup = [...requests.values()];
+      const cleanup = [...requests.values(), ...writers];
       if (persistence) cleanup.push(persistence.then(() => {}, () => {}));
-      await boundedCleanup(cleanup);
+      let confirmed = false;
+      try { await boundedCleanup(cleanup); confirmed = true; }
+      finally { operation.onCleanup?.(confirmed); }
     }
   }
 
@@ -593,6 +610,8 @@ interface SendInput {
   /** Aborted when the host stops the whole request (cancel or deadline). */
   signal: AbortSignal;
   onRequest: (req: ClientRequest) => void;
+  /** Receives the paced writer, if one was started; it settles when the writer has ended. */
+  onWriter: (writer: Promise<void>) => void;
 }
 
 /** Resolves after `ms` or as soon as `signal` aborts; neither outcome leaves a timer or listener behind. */
@@ -717,8 +736,8 @@ function send(input: SendInput): Promise<Sent> {
     req.once('close', stopPacing);
     if (input.signal.aborted) stopPacing();
     else input.signal.addEventListener('abort', stopPacing, { once: true });
-    void writePacedBody(req, input.body, input.bodyPacing, pacingAbort.signal).catch(fail)
-      .finally(() => input.signal.removeEventListener('abort', stopPacing));
+    input.onWriter(writePacedBody(req, input.body, input.bodyPacing, pacingAbort.signal).catch(fail)
+      .finally(() => input.signal.removeEventListener('abort', stopPacing)));
   });
 }
 

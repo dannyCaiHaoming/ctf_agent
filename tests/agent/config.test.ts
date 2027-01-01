@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Check } from 'typebox/value';
 import { expect, it } from 'vitest';
-import { parseLaunchArgs } from '../../apps/launcher/src/launch.js';
+import { launch, parseCliArgs, parseLaunchArgs } from '../../apps/launcher/src/launch.js';
 import { loadLocalEnv } from '../../apps/launcher/src/local-env.js';
 import { loadPiConfig } from '../../apps/launcher/src/pi-config.js';
 import { BUDGET_FIELDS, loadReleaseProfile, PROFILE_FIELDS } from '../../apps/launcher/src/profile.js';
@@ -97,6 +97,32 @@ it('模型設定接受 agents.branch 覆寫', async () => {
 it('命令列拒絕未知參數與缺少的值', () => {
   expect(parseLaunchArgs(['--profile', 'p', '--deadline-ms', '5', '--allow-host-jobs'])).toEqual({ profile: 'p', deadlineMs: 5, allowHostJobs: true });
   for (const argv of [['--unknown', 'x'], ['--profile'], ['profile']]) expect(() => parseLaunchArgs(argv)).toThrow(/invalid argument/);
+});
+
+it('批次旗標與單題旗標互斥；數值旗標只接受正整數，重複與缺值拒絕', () => {
+  expect(parseCliArgs(['--profile', 'p', '--batch', '--batch-id', 'b1', '--concurrency', '2', '--deadline-ms', '5000', '--experience', 'isolated']))
+    .toEqual({ mode: 'batch', options: { profile: 'p', batchId: 'b1', concurrency: 2, deadlineMs: 5000, experience: 'isolated' } });
+  expect(parseCliArgs(['--challenge', 'a', '--run-id', 'r'])).toEqual({ mode: 'single', options: { challenge: 'a', runId: 'r' } });
+  const refused: Array<[string[], string]> = [
+    [['--batch', '--challenge', 'a'], '--batch cannot be combined with --challenge'],
+    [['--batch', '--run-id', 'r'], '--batch does not accept --run-id; use --batch-id'],
+    [['--batch', '--experience', 'shared.jsonl'], 'batch experience must be isolated'],
+    [['--batch-id', 'b'], '--batch-id and --concurrency require --batch'],
+    [['--concurrency', '2'], '--batch-id and --concurrency require --batch'],
+    [['--batch', '--concurrency', '0'], 'invalid argument --concurrency: expected a positive integer'],
+    [['--batch', '--concurrency', '1.5'], 'invalid argument --concurrency: expected a positive integer'],
+    [['--deadline-ms', '-1'], 'invalid argument --deadline-ms: expected a positive integer'],
+    [['--batch', '--batch'], 'invalid argument --batch'],
+    [['--challenge'], 'invalid argument --challenge']
+  ];
+  for (const [argv, message] of refused) expect(() => parseCliArgs(argv), argv.join(' ')).toThrow(message);
+  expect(() => parseLaunchArgs(['--batch'])).toThrow('invalid argument --batch');
+});
+
+it('執行時限必須是正整數且不超過計時器上限，在任何準備之前拒絕', async () => {
+  const profile = join(CONFIG, 'release-profile.example.json');
+  await expect(launch({ profile, deadlineMs: 0 })).rejects.toThrow('run deadline must be a positive integer of milliseconds');
+  await expect(launch({ profile, deadlineMs: 2_147_483_648 })).rejects.toThrow('run deadline must not exceed 2147483647 ms');
 });
 
 it('.env 只補上未設定的變數，不覆寫既有值', async () => {

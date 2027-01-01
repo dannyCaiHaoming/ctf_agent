@@ -67,7 +67,8 @@ async function writeStreamToFile(
   initialOffset: number,
   maxAllowedTotal: number,
   isComplete?: () => boolean,
-  onChunk?: (currentBytes: number) => void
+  onChunk?: (currentBytes: number) => void,
+  accept?: (bytes: number) => void
 ): Promise<number> {
   const ws = createWriteStream(destPath, { flags });
   let err: unknown;
@@ -82,6 +83,7 @@ async function writeStreamToFile(
       if (initialOffset + written > maxAllowedTotal) {
         throw new DepPrefetchFailed('size_limit');
       }
+      accept?.(chunk.length);
       if (!ws.write(chunk)) await once(ws, 'drain');
       if (onChunk && Date.now() - lastProgressAt >= 10_000) {
         lastProgressAt = Date.now();
@@ -151,7 +153,13 @@ export async function safeOfficialDownloadToFile(
   const maxTotalAttempts = options.maxTotalAttempts ?? DEP_CAPS.runtimeMaxTotalAttempts;
   const lookup = options.dnsLookup ?? defaultDnsLookup;
   const transport = options.streamTransport ?? ((req: Parameters<SafeStreamTransportFn>[0]) => defaultHttpsStreamTransport(req));
-  const sleepFn = options.sleep ?? (ms => new Promise<void>(r => setTimeout(r, ms)));
+  const { accept, signal } = options;
+  const sleepFn = options.sleep ?? (ms => new Promise<void>(resolve => {
+    const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  }));
+  const stopIfCancelled = () => { if (signal?.aborted) throw new DepPrefetchFailed('cancelled'); };
   const metaPath = `${destPartPath}.json`;
   const startedAt = Date.now();
   const deadline = startedAt + totalTimeoutMs;
@@ -159,6 +167,8 @@ export async function safeOfficialDownloadToFile(
   await mkdir(dirname(destPartPath), { recursive: true });
   const initialState = await readPartState(destPartPath, metaPath, urlString, options.maxBytes);
   const initialOffset = initialState.offset;
+  // 沿用既有續傳檔的內容也是本題接受的內容，只在這裡計一次。
+  if (initialOffset) accept?.(initialOffset);
   let resumedBytes = initialOffset;
   let stalledFailures = 0;
 
@@ -178,6 +188,7 @@ export async function safeOfficialDownloadToFile(
   };
 
   for (let attempt = 1; ; attempt++) {
+    stopIfCancelled();
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) throw new DepPrefetchFailed('timeout');
 
@@ -211,7 +222,8 @@ export async function safeOfficialDownloadToFile(
           timeoutMs: hopBudget,
           idleTimeoutMs: Math.min(idleTimeoutMs, hopBudget),
           maxBytes: options.maxBytes,
-          ...(options.proxyUrl ? { proxyUrl: options.proxyUrl } : {})
+          ...(options.proxyUrl ? { proxyUrl: options.proxyUrl } : {}),
+          ...(signal ? { signal } : {})
         });
         if (
           activeRes.statusCode === 301 || activeRes.statusCode === 302 ||
@@ -262,7 +274,7 @@ export async function safeOfficialDownloadToFile(
         await writeFile(metaPath, JSON.stringify({ url: urlString, ...(etag ?? meta?.etag ? { etag: etag ?? meta?.etag } : {}), totalBytes: range.total }));
         await writeStreamToFile(
           res.stream, destPartPath, 'a', offset, Math.min(options.maxBytes, range.total),
-          res.isComplete, bytes => emitProgress('progress', bytes, expectedTotal, attempt)
+          res.isComplete, bytes => emitProgress('progress', bytes, expectedTotal, attempt), accept
         );
       } else if (res.statusCode === 200) {
         const clRaw = headerFirst(res.headers, 'content-length');
@@ -277,7 +289,7 @@ export async function safeOfficialDownloadToFile(
         await writeFile(metaPath, JSON.stringify({ url: urlString, ...(etag ? { etag } : {}), ...(expectedTotal !== undefined ? { totalBytes: expectedTotal } : {}) }));
         await writeStreamToFile(
           res.stream, destPartPath, 'w', 0, expectedTotal ?? options.maxBytes,
-          res.isComplete, bytes => emitProgress('progress', bytes, expectedTotal, attempt)
+          res.isComplete, bytes => emitProgress('progress', bytes, expectedTotal, attempt), accept
         );
       } else {
         if (res.statusCode === 429 || res.statusCode === 503) lastRetryAfterMs = parseRetryAfterMs(res.headers);
@@ -296,6 +308,8 @@ export async function safeOfficialDownloadToFile(
       return await finishPart(resumedBytes, attempt);
     } catch (err) {
       activeRes?.destroy?.();
+      // 取消時保留續傳檔，之後的預取可接著用。
+      stopIfCancelled();
       const reason = err instanceof DepPrefetchFailed ? err.reason : `network:${err instanceof Error ? err.message : String(err)}`;
       const retryable = reason === 'timeout' || reason.startsWith('network:') ||
         reason === 'http_429' || reason === 'http_502' || reason === 'http_503' || reason === 'http_504';
@@ -316,6 +330,7 @@ export async function safeOfficialDownloadToFile(
       const sleepMs = Math.min(backoffMs, Math.max(0, timeLeft));
       emitProgress('retry', afterSize, currentTotalBytes, attempt, reason);
       if (sleepMs > 0) await sleepFn(sleepMs);
+      stopIfCancelled();
     }
   }
 }

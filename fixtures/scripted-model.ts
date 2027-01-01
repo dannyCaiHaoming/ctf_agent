@@ -6,7 +6,7 @@ import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 export interface ScriptedReply {
-  text?: string; reasoning?: string; toolCalls?: { name: string; arguments: unknown }[];
+  text?: string; reasoning?: string; toolCalls?: { name: string; arguments: unknown; /** 省略時依請求序號產生。 */ id?: string }[];
   finishReason?: string; usage?: { prompt_tokens: number; completion_tokens: number } | null;
   /** 非 200 時直接回錯誤。 */
   status?: number;
@@ -47,7 +47,7 @@ export async function startScriptedModel(reply: (request: ChatRequest, index: nu
     if (answer.hang) return;
     if (answer.reasoning) send({ reasoning_content: answer.reasoning });
     if (answer.text) send({ content: answer.text });
-    answer.toolCalls?.forEach((call, i) => send({ tool_calls: [{ index: i, id: `call_${index}_${i + 1}`, type: 'function', function: { name: call.name, arguments: typeof call.arguments === 'string' ? call.arguments : JSON.stringify(call.arguments) } }] }));
+    answer.toolCalls?.forEach((call, i) => send({ tool_calls: [{ index: i, id: call.id ?? `call_${index}_${i + 1}`, type: 'function', function: { name: call.name, arguments: typeof call.arguments === 'string' ? call.arguments : JSON.stringify(call.arguments) } }] }));
     send({}, answer.finishReason ?? (answer.toolCalls?.length ? 'tool_calls' : 'stop'));
     if (answer.usage !== null) res.write(`data: ${JSON.stringify({ id: `chat-${index}`, object: 'chat.completion.chunk', created: 0, model: body.model, choices: [], usage: { ...(answer.usage ?? { prompt_tokens: 100 + index, completion_tokens: 10 }), total_tokens: 0 } })}\n\n`);
     res.end('data: [DONE]\n\n');

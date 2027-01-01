@@ -1,31 +1,36 @@
-// Run preparation: before the engine starts, check every challenge and pin its materials into
+// Run preparation: before the engine starts, check this run's challenge and pin its materials into
 // workspace/<id>/materials/. Everything is validated first and written afterwards, so a rejected run
-// leaves nothing under workspace/. Any failure rejects the whole run (Blocked).
+// leaves nothing under workspace/. Any failure rejects this run (Blocked).
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { basename, join } from 'node:path';
 import { Blocked } from './blocked.js';
-import { loadChallengeList, type Challenge } from './challenges.js';
+import type { Challenge } from './challenges.js';
+import { createRedactor } from './trace.js';
 
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 interface Reachability { checkedAt: string; reachable: boolean; timeoutMs: number; error?: string }
 interface Pinned { name: string; source: string | null; sha256: string; bytes: number; content: Buffer }
 
-/** One TCP connect, closed immediately, nothing sent. */
-export function checkReachable(host: string, port: number, timeoutMs: number): Promise<Reachability> {
-  return new Promise(done => {
+/** One TCP connect, closed immediately, nothing sent. An aborted signal closes the socket and rejects. */
+export function checkReachable(host: string, port: number, timeoutMs: number, signal?: AbortSignal): Promise<Reachability> {
+  return new Promise((done, fail) => {
+    signal?.throwIfAborted();
     const checkedAt = new Date().toISOString();
     const socket = connect({ host, port });
-    const finish = (reachable: boolean, error?: string) => { socket.destroy(); done({ checkedAt, reachable, timeoutMs, ...(error ? { error } : {}) }); };
+    const settle = () => { signal?.removeEventListener('abort', cancel); socket.destroy(); };
+    const cancel = () => { settle(); fail(signal!.reason); };
+    const finish = (reachable: boolean, error?: string) => { settle(); done({ checkedAt, reachable, timeoutMs, ...(error ? { error } : {}) }); };
+    signal?.addEventListener('abort', cancel, { once: true });
     socket.setTimeout(timeoutMs, () => finish(false, 'timeout'));
     socket.once('connect', () => finish(true));
     socket.once('error', e => finish(false, (e as NodeJS.ErrnoException).code ?? e.message));
   });
 }
 
-async function collect(challenge: Challenge, secrets: string[]): Promise<Pinned[]> {
+async function collect(challenge: Challenge, secrets: readonly string[]): Promise<Pinned[]> {
   const files: Array<{ name: string; source: string | null; content: Buffer }> = [];
   const seen = new Set<string>();
   if (challenge.statement) {
@@ -88,56 +93,56 @@ export interface PreparedChallenge {
   materialsDir: string;
 }
 
-export async function prepareRun(input: { challengesPath: string | undefined; workspace: string; evidence: string; secrets: string[] }): Promise<PreparedChallenge[]> {
-  if (!input.challengesPath) throw new Blocked('release profile has no challenges field');
-  const list = await loadChallengeList(input.challengesPath);
-  const pinned = new Map<string, Pinned[]>();
-  for (const challenge of list.challenges) pinned.set(challenge.id, await collect(challenge, input.secrets));
+export interface PrepareRunInput {
+  challenge: Challenge;
+  challengeListPath: string;
+  reachabilityTimeoutMs: number;
+  workspace: string;
+  evidence: string;
+  secrets: readonly string[];
+  signal?: AbortSignal;
+}
 
-  const reachability = new Map<string, Reachability>();
-  const extraReachability = new Map<string, Reachability[]>();
-  await Promise.all(list.challenges.filter(c => c.target).map(async c => {
-    reachability.set(c.id, await checkReachable(c.target!.host, c.target!.port, list.reachabilityTimeoutMs));
-    if (c.extraTargets?.length) {
-      extraReachability.set(c.id, await Promise.all(c.extraTargets.map(extra => checkReachable(extra.host, extra.port, list.reachabilityTimeoutMs))));
-    }
-  }));
-  const record = (c: Challenge) => ({
-    id: c.id, ...(c.title ? { title: c.title } : {}),
-    target: c.target ?? null, reachability: reachability.get(c.id) ?? null,
-    ...(c.extraTargets?.length ? { extraTargets: c.extraTargets, extraReachability: extraReachability.get(c.id) ?? [] } : {}),
-    materials: (pinned.get(c.id) ?? []).map(({ name, source, sha256, bytes }) => ({ name, source: source ?? 'inline statement', sha256, bytes }))
-  });
-  const unreachable = list.challenges.filter(c =>
-    reachability.get(c.id)?.reachable === false ||
-    (extraReachability.get(c.id) ?? []).some(r => !r.reachable)
-  );
-  if (unreachable.length) {
-    await writeFile(join(input.evidence, 'challenges.json'), JSON.stringify({ rejected: true, challengeList: list.path, challenges: list.challenges.map(record) }, null, 2), { flag: 'wx' });
-    const details = unreachable.map(c => {
-      const primary = reachability.get(c.id);
-      if (primary && !primary.reachable) return `${c.id} (${primary.error})`;
-      const bad = (extraReachability.get(c.id) ?? []).find(r => !r.reachable);
-      return `${c.id} (${bad?.error ?? 'unreachable'})`;
-    });
-    throw new Blocked(`challenge target unreachable: ${details.join(', ')}`);
-  }
+/** 固定一題的材料並檢查可達性；呼叫前須先通過 `validateChallengeFiles`。 */
+export async function prepareRun(input: PrepareRunInput): Promise<PreparedChallenge> {
+  const { challenge, signal } = input, timeoutMs = input.reachabilityTimeoutMs;
+  signal?.throwIfAborted();
+  const pinned = await collect(challenge, input.secrets);
 
-  for (const challenge of list.challenges) {
-    const directory = join(input.workspace, challenge.id, 'materials');
-    await mkdir(directory, { recursive: true });
-    for (const file of pinned.get(challenge.id)!) {
-      const destination = join(directory, file.name);
-      await writeFile(destination, file.content, { flag: 'wx' });
-      await chmod(destination, 0o444);
+  let reachability: Reachability | null = null, extraReachability: Reachability[] = [];
+  if (challenge.target) {
+    reachability = await checkReachable(challenge.target.host, challenge.target.port, timeoutMs, signal);
+    if (challenge.extraTargets?.length) {
+      extraReachability = await Promise.all(challenge.extraTargets.map(extra => checkReachable(extra.host, extra.port, timeoutMs, signal)));
     }
   }
-  await writeFile(join(input.evidence, 'challenges.json'), JSON.stringify({ rejected: false, challengeList: list.path, challenges: list.challenges.map(record) }, null, 2), { flag: 'wx' });
-  return list.challenges.map(c => {
-    const statement = pinned.get(c.id)?.find(file => file.name === 'statement.md')?.content.toString('utf8') ?? '';
-    return { id: c.id, title: c.title ?? null, target: c.target ?? null, reachability: reachability.get(c.id) ?? null,
-      ...(c.extraTargets?.length ? { extraTargets: c.extraTargets, extraReachability: extraReachability.get(c.id) ?? [] } : {}),
-      materials: pinned.get(c.id)!.map(({ name, sha256, bytes }) => ({ name, sha256, bytes })), answerFormat: extractAnswerFormat(statement),
-      materialsDir: join(input.workspace, c.id, 'materials') };
-  });
+  signal?.throwIfAborted();
+  const record = {
+    id: challenge.id, ...(challenge.title ? { title: challenge.title } : {}),
+    target: challenge.target ?? null, reachability,
+    ...(challenge.extraTargets?.length ? { extraTargets: challenge.extraTargets, extraReachability } : {}),
+    materials: pinned.map(({ name, source, sha256, bytes }) => ({ name, source: source ?? 'inline statement', sha256, bytes }))
+  };
+  const evidence = (rejected: boolean) => writeFile(join(input.evidence, 'challenges.json'),
+    JSON.stringify(createRedactor(input.secrets).value({ rejected, challengeList: input.challengeListPath, challenges: [record] }).value, null, 2), { flag: 'wx', mode: 0o600 });
+  const unreachable = reachability?.reachable === false ? reachability : extraReachability.find(r => !r.reachable);
+  if (unreachable) {
+    await evidence(true);
+    throw new Blocked(`challenge target unreachable: ${challenge.id} (${unreachable.error ?? 'unreachable'})`);
+  }
+
+  const materialsDir = join(input.workspace, challenge.id, 'materials');
+  await mkdir(materialsDir, { recursive: true, mode: 0o700 });
+  for (const file of pinned) {
+    const destination = join(materialsDir, file.name);
+    await writeFile(destination, file.content, { flag: 'wx' });
+    await chmod(destination, 0o444);
+  }
+  await evidence(false);
+  const statement = pinned.find(file => file.name === 'statement.md')?.content.toString('utf8') ?? '';
+  return {
+    id: challenge.id, title: challenge.title ?? null, target: challenge.target ?? null, reachability,
+    ...(challenge.extraTargets?.length ? { extraTargets: challenge.extraTargets, extraReachability } : {}),
+    materials: pinned.map(({ name, sha256, bytes }) => ({ name, sha256, bytes })), answerFormat: extractAnswerFormat(statement), materialsDir
+  };
 }

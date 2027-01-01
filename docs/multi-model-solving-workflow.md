@@ -115,6 +115,8 @@ npx --no-install tsx scripts/trace.ts "$RUN_DIR" omitted
 
 其他檢視（`handoff`、`memory`、`retrieval`、`compaction`、`request`、`response`、`tool`）含模型或工具原文，只在定位需要時取必要欄位與行；`finalText` 等模型文字不抄入交接或派單。舊格式 run 改讀 `progress.jsonl`、`control-audit.json`、`metadata.json`。解出與提交狀態另核 `evidence/completion-results.json`。
 
+批次入口（`launch.ts --batch`）的結果在 `<runs root>/batches/<batch id>/`：依 `batch.json` 各項的 `relativeRunDir` 定位 `runs/<run id>/`，`RUN_DIR` 指到單一子 run 目錄。`stop` 只讀 trace，不讀 `state/run.json`，不能單獨證明狀態檔已發布；狀態檔缺失或該項記 `persistence_failed` 時，不得依 `stop` 認定正常完成（見[執行與紀錄](development/run-lifecycle.md#單題與批次)）。
+
 未解題依[五步診斷](unsolved-challenge-diagnosis-playbook.md#1-五步診斷流程先結構後機制防止事後歸因偏差)由外而內核對。只有結構化資料與 `run-report.md`、`post-run-diagnosis.md` 仍判不出語意時，才派一個唯讀 Pi 子任務抽取去敏流程事實，或依診斷手冊 §1.2 做參考對照。
 
 | 漏斗 | 典型訊號 | 處置與門檻（「立即／累積」是處置時機） |

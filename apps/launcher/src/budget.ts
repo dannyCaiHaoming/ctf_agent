@@ -4,6 +4,7 @@
  * `tokens` 只是下界，實際超額可能更高）。只做計數與准入，不含策略。
  * 分支沒有子配額（`BranchBudget` 只看自己的時間與回報狀態），所有准入都委派給 `RunBudget` 記帳。
  */
+import type { OriginAllocation } from './allocation.js';
 import type { Budget as Limits } from './profile.js';
 
 export interface TokenUsage { input: number; output: number; reasoning?: number; cacheRead: number; cacheWrite: number }
@@ -22,6 +23,12 @@ export class BranchBudgetExceeded extends Error {
 /** 分支回報登記後拒絕新的模型與工具准入。訊息避開 Pi 判為暫時性錯誤的字樣（`timeout`、`terminated` 等）。 */
 export class BranchClosed extends Error { constructor() { super('branch_closed'); } }
 
+/**
+ * run 的硬截止已到。刻意不繼承 `BudgetExceeded`／`BranchBudgetExceeded`：停止原因是 `deadline`，不是配額用盡，
+ * 也不能被當成分支收尾拒單。訊息避開 Pi 判為暫時性錯誤的字樣。
+ */
+export class DeadlineExceeded extends Error { constructor() { super('run_deadline_exceeded'); } }
+
 export interface BudgetRemaining { modelCalls: number; tokens: number; jobs: number; seconds: number; httpHops: number }
 export interface BudgetSnapshot { modelCalls: number; observableTokens: number; observableTokensIsLowerBound: boolean; usageUnavailable: number; jobs: number; httpHops: number }
 
@@ -34,6 +41,10 @@ export interface BudgetPort {
   remaining(): BudgetRemaining;
   admitModelCall(wanted: number): number;
   settleModelCall(cap: number, usage: TokenUsage | undefined): void;
+  /** 撤銷一次已准入、但 host 能證明沒有進入實際 `fetch` 的呼叫。每次預留只能終結一次，與 `settleModelCall` 互斥。 */
+  cancelUnsentModelCall(cap: number): void;
+  /** run 硬截止的同步檢查：第一次發現已到期時先通知停止，再拋 `DeadlineExceeded`。分支委派給父 run。 */
+  assertWithinDeadline(): void;
   checkJobAvailable(): void;
   admitJob(): void;
   admitHop(origin: string): string | (() => void);
@@ -57,7 +68,16 @@ export function branchReportReserveMs(batchMs: number): number {
  * 同時在途的目標請求：每題總數，其中分支最多占 `branch`（其餘留給 lead）；
  * 分段寫入（刻意拖長的連線）另有每題與整個 run 的上限。
  */
-const HTTP_IN_FLIGHT = { challenge: 8, branch: 6, pacedChallenge: 1, pacedRun: 2 };
+export const HTTP_IN_FLIGHT = { challenge: 8, branch: 6, pacedChallenge: 1, pacedRun: 2 };
+/**
+ * 批次子 run 的額外限制；單題省略全部欄位，行為與原本一致。
+ * `windowStart` 與 `now`、`deadline` 同一時間原點，bucket 一律以它為初始計時點，延遲建立或延遲啟動不多拿也不少拿補充量。
+ */
+export interface RunBudgetOptions {
+  readonly origins?: ReadonlyMap<string, OriginAllocation>;
+  readonly windowStart?: number;
+  readonly pacedRun?: number;
+}
 export const VERIFY_RESERVE_MIN_SECONDS = 60;
 export const VERIFY_RESERVE_RATIO = 0.05;
 export const VERIFY_RESERVE_MAX_RATIO = 0.25;
@@ -73,11 +93,27 @@ export class RunBudget implements BudgetPort {
   #reserved = 0;
   readonly #httpInFlight = new Set<{ challenge: string; paced: boolean; branch: boolean }>();
   readonly #buckets = new Map<string, { tokens: number; at: number }>();
+  #onDeadline: (() => void) | undefined;
 
-  constructor(readonly limits: Limits, readonly deadline: number, private readonly now: () => number = Date.now) {}
+  constructor(readonly limits: Limits, readonly deadline: number, private readonly now: () => number = Date.now, private readonly options: RunBudgetOptions = {}) {}
+
+  /** run 執行器接上本題的停止入口；任何准入點第一次看到已截止時，先經它停止再拒單。停止入口本身必須冪等。 */
+  onDeadline(stop: () => void): void { this.#onDeadline = stop; }
+
+  /** 到期即為 true；同時通知停止入口（在回傳之前），所以拒單之前停止原因已經記下。 */
+  #expired(): boolean {
+    if (this.now() < this.deadline) return false;
+    this.#onDeadline?.();
+    return true;
+  }
+
+  assertWithinDeadline(): void {
+    if (this.#expired()) throw new DeadlineExceeded();
+  }
 
   /** 准入一次模型請求（重試也算一次），回傳輸出上限。並行會話的在途輸出先預留，避免一起衝過上限。 */
   admitModelCall(wanted: number): number {
+    this.assertWithinDeadline();
     if (this.modelCalls >= this.limits.maxSteps) throw new BudgetExceeded('maxSteps');
     const room = this.limits.maxObservableTokens - this.tokens - this.#reserved;
     if (room <= 0) throw new BudgetExceeded('maxObservableTokens');
@@ -93,7 +129,13 @@ export class RunBudget implements BudgetPort {
     else this.usageUnavailable++;
   }
 
+  cancelUnsentModelCall(cap: number): void {
+    this.#reserved -= cap;
+    this.modelCalls--;
+  }
+
   checkJobAvailable(): void {
+    this.assertWithinDeadline();
     if (this.jobs >= this.limits.maxToolJobs) throw new BudgetExceeded('maxToolJobs');
   }
 
@@ -104,23 +146,37 @@ export class RunBudget implements BudgetPort {
 
   /** 每個目標來源一個 token bucket；回傳拒絕代碼，或取消這次預留的函式。 */
   admitHop(origin: string): string | (() => void) {
+    // 截止先於任何計數與 token 變動，拒絕時不增加 hop、不消耗 token。
+    if (this.#expired()) return 'deadline';
     if (this.hops >= this.limits.maxHttpHops) return 'http run total';
-    const { httpBurst, httpRatePerSecond } = this.limits, at = this.now();
-    const bucket = this.#buckets.get(origin) ?? { tokens: httpBurst, at };
-    bucket.tokens = Math.min(httpBurst, bucket.tokens + Math.max(0, at - bucket.at) / 1000 * httpRatePerSecond);
-    bucket.at = at;
+    const share = this.options.origins?.get(origin);
+    const burst = share?.burst ?? this.limits.httpBurst, rate = share?.ratePerSecond ?? this.limits.httpRatePerSecond, at = this.now();
+    const bucket = this.#buckets.get(origin) ?? { tokens: share?.initialTokens ?? burst, at: share ? this.options.windowStart ?? at : at };
+    const elapsedMs = at - bucket.at;
+    // 時間回退（或讀數不是有限值）時不補充，也不把基準往回移；否則同一段時間會被算兩次。
+    if (elapsedMs > 0) {
+      const refilled = bucket.tokens + elapsedMs / 1000 * rate;
+      bucket.tokens = Number.isFinite(refilled) ? Math.min(burst, refilled) : bucket.tokens;
+      bucket.at = at;
+    }
     this.#buckets.set(origin, bucket);
-    if (bucket.tokens < 1) return 'http rate';
+    if (!(bucket.tokens >= 1)) return 'http rate';
     bucket.tokens--; this.hops++;
-    return () => { bucket.tokens++; this.hops--; };
+    let undone = false;
+    return () => {
+      if (undone) return;
+      undone = true;
+      bucket.tokens = Math.min(burst, bucket.tokens + 1); this.hops--;
+    };
   }
 
   /** 佔用一個在途名額；回傳拒絕代碼，或釋放名額的函式。 */
   admitHttp(challenge: string, paced: boolean, branch = false): string | (() => void) {
+    if (this.#expired()) return 'deadline';
     const active = [...this.#httpInFlight], own = active.filter(r => r.challenge === challenge);
     if (own.length >= HTTP_IN_FLIGHT.challenge) return 'http limit';
     if (branch && own.filter(r => r.branch).length >= HTTP_IN_FLIGHT.branch) return 'branch http limit';
-    if (paced && (own.filter(r => r.paced).length >= HTTP_IN_FLIGHT.pacedChallenge || active.filter(r => r.paced).length >= HTTP_IN_FLIGHT.pacedRun)) return 'http body pacing concurrency';
+    if (paced && (own.filter(r => r.paced).length >= HTTP_IN_FLIGHT.pacedChallenge || active.filter(r => r.paced).length >= (this.options.pacedRun ?? HTTP_IN_FLIGHT.pacedRun))) return 'http body pacing concurrency';
     const slot = { challenge, paced, branch };
     this.#httpInFlight.add(slot);
     return () => { this.#httpInFlight.delete(slot); };
@@ -206,8 +262,17 @@ export class BranchBudget implements BudgetPort {
     else this.usageUnavailable++;
   }
 
+  cancelUnsentModelCall(cap: number): void {
+    this.parent.cancelUnsentModelCall(cap);
+    this.modelCalls--;
+  }
+
+  /** 分支自己的截止只約束分支（收尾拒單）；這裡查的是整個 run 的硬截止。 */
+  assertWithinDeadline(): void { this.parent.assertWithinDeadline(); }
+
   checkJobAvailable(): void {
     this.assertOpen();
+    this.parent.assertWithinDeadline();
     // 最後這段時間只回報：已啟動的 job 時限本來就夾到這裡。
     if (this.now() >= this.softDeadline) throw new BranchBudgetExceeded('deadline');
     this.parent.checkJobAvailable();
@@ -225,7 +290,12 @@ export class BranchBudget implements BudgetPort {
     const undo = this.parent.admitHop(origin);
     if (typeof undo === 'string') return undo;
     this.hops++;
-    return () => { undo(); this.hops--; };
+    let undone = false;
+    return () => {
+      if (undone) return;
+      undone = true;
+      undo(); this.hops--;
+    };
   }
 
   admitHttp(challenge: string, paced: boolean): string | (() => void) {

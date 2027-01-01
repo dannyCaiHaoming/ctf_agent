@@ -1,6 +1,7 @@
 // 相依預抓的掛載常數、上限、拒絕錯誤與共用型別。
 // 放在最底層：同目錄各模組都依賴它，它不依賴任何同目錄模組。
 
+import type { PrefetchRunLimits } from '../allocation.js';
 import type { Mount } from '../crate-prefetch.js';
 import { DEPS_MOUNT } from '../job-tools.js';
 
@@ -37,7 +38,28 @@ export class DepPrefetchFailed extends Error {
   constructor(readonly reason: string) { super(reason); }
 }
 
-export interface FoundMaterialFile { challenge: string; path: string; content: string }
+/** 本題分到零份額的類別一律以這個原因略過。 */
+export const ALLOCATION_ZERO = 'batch_allocation_zero';
+
+/**
+ * 本題一類預取接受的累積內容位元組。接受即計入：之後校驗、解壓失敗或重新下載都不退還。
+ * 超出剩餘額度的那一段不接受。
+ */
+export class ByteMeter {
+  #used = 0;
+  constructor(readonly limit: number) {}
+  get remaining(): number { return Math.max(0, this.limit - this.#used); }
+  take(bytes: number): boolean {
+    if (bytes > this.remaining) return false;
+    this.#used += bytes;
+    return true;
+  }
+}
+
+export type DepLimits = Pick<PrefetchRunLimits, 'pomFiles' | 'textFiles' | 'textTotalBytes' | 'mavenArtifacts' | 'mavenTotalBytes' | 'runtimeUrls' | 'runtimeTotalBytes'>;
+
+/** `bytes` 是材料內的原始大小；省略時以 `content` 的 UTF-8 長度計。 */
+export interface FoundMaterialFile { challenge: string; path: string; content: string; bytes?: number }
 
 export interface PomDependency {
   groupId: string;
@@ -75,6 +97,8 @@ export type SafeTransportFn = (request: {
   pinned: DnsRecord;
   timeoutMs: number;
   maxBytes: number;
+  accept?: (bytes: number) => void;
+  signal?: AbortSignal;
 }) => Promise<TransportResponse>;
 
 export interface SafeFetchOptions {
@@ -88,6 +112,9 @@ export interface SafeFetchOptions {
   redirectHostPatterns?: Readonly<Record<string, ReadonlyArray<RegExp>>>;
   dnsLookup?: DnsLookupFn;
   transport?: SafeTransportFn;
+  /** 逐段回報接受的內容位元組；超過本題剩餘額度時拋出，傳輸隨即中止。 */
+  accept?: (bytes: number) => void;
+  signal?: AbortSignal;
 }
 
 export interface SafeStreamResponse {
@@ -106,6 +133,7 @@ export type SafeStreamTransportFn = (request: {
   idleTimeoutMs: number;
   maxBytes: number;
   proxyUrl?: string;
+  signal?: AbortSignal;
 }) => Promise<SafeStreamResponse>;
 
 export interface DownloadProgressEvent {
@@ -130,8 +158,14 @@ export interface SafeDownloadOptions extends SafeFetchOptions {
 export interface DepPrefetchOptions {
   image: string;
   materials: Array<{ challenge: string; dir: string }>;
+  /** 本次預取可寫的快取。 */
   cacheDir: string;
+  /** 唯讀預熱來源：只查不寫，接受的成品複製到 `cacheDir`。 */
+  seedCacheDir?: string;
   stateDir: string;
+  /** 本題累積上限；省略即全部上限。 */
+  limits?: DepLimits;
+  signal?: AbortSignal;
   docker?: string;
   runtimeAllowlist?: ReadonlyArray<string>;
   allowFakeIpProxy?: boolean;
@@ -143,6 +177,8 @@ export interface DepPrefetchOptions {
     allowlist: ReadonlySet<string>;
     maxBytes: number;
     redirectHostPatterns?: Readonly<Record<string, ReadonlyArray<RegExp>>>;
+    accept?: (bytes: number) => void;
+    signal?: AbortSignal;
   }) => Promise<Uint8Array>;
   dnsLookup?: DnsLookupFn;
   scan?: (image: string, materials: DepPrefetchOptions['materials']) => Promise<{

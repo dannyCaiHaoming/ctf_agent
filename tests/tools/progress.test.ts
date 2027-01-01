@@ -1,8 +1,9 @@
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { Experience } from '../../apps/launcher/src/memory.js';
-import { formatDuration, formatProgressLine, PROGRESS_INTERVAL_MS, startProgressReporter, type ProgressSnapshot } from '../../apps/launcher/src/progress.js';
+import { formatDuration, formatProgressLine, PROGRESS_INTERVAL_MS, startProgressReporter, type ProgressSink, type ProgressSnapshot } from '../../apps/launcher/src/progress.js';
 import { solvingModel } from '../../fixtures/offline-task.js';
 import type { ChatRequest, ScriptedReply } from '../../fixtures/scripted-model.js';
 import { sleep } from '../helpers/async-utils.js';
@@ -185,6 +186,44 @@ describe('回報器', () => {
     reporter.stop();
     expect(write).not.toHaveBeenCalled();
     expect(sink.listenerCount('error')).toBe(0);
+  });
+});
+
+describe('同一 sink 的多個回報器', () => {
+  /** 寫入回呼全部扣住，可用任意順序完成；`Writable` 會自己排序，做不出逆序。 */
+  function heldSink() {
+    const callbacks: Array<(error?: Error | null) => void> = [];
+    const sink = Object.assign(new EventEmitter(), {
+      destroyed: false, writable: true, writableEnded: false,
+      write: (_line: string, callback: (error?: Error | null) => void) => { callbacks.push(callback); return true; }
+    });
+    return { sink: sink as unknown as ProgressSink & EventEmitter, callbacks };
+  }
+
+  it.each(['正常完成', '回呼先報錯、之後才發 error', 'error 事件先到'] as const)('只掛一個 error listener；%s並以逆序完成後回到原數量', async path => {
+    vi.useFakeTimers();
+    const { sink, callbacks } = heldSink(), own = () => {};
+    sink.on('error', own);
+    const reporters = Array.from({ length: 13 }, () => startProgressReporter({ snapshot, sink, intervalMs: 10 }));
+    expect(sink.listenerCount('error')).toBe(2);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(callbacks).toHaveLength(13);
+    const failure = new Error('EPIPE');
+    if (path === 'error 事件先到') sink.emit('error', failure);
+    for (const callback of [...callbacks].reverse()) callback(path === '正常完成' ? null : failure);
+    // 寫入失敗的回呼之後，監聽要留到事件收到為止。
+    if (path === '回呼先報錯、之後才發 error') {
+      expect(sink.listenerCount('error')).toBe(2);
+      sink.emit('error', failure);
+    }
+    if (path === '正常完成') {
+      for (const reporter of reporters.slice(0, -1)) reporter.stop();
+      expect(sink.listenerCount('error')).toBe(2);
+      reporters.at(-1)!.stop();
+    }
+    expect(sink.listeners('error')).toEqual([own]);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(callbacks).toHaveLength(13);
   });
 });
 

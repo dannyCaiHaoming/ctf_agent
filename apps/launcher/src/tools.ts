@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { StringEnum } from '@earendil-works/pi-ai';
 import { Type, type TSchema } from 'typebox';
 import { snapshotWork, type ArtifactSource, type HttpResponseFacts } from './artifact-tools.js';
-import { BranchBudgetExceeded, BranchClosed, BudgetExceeded, type BranchBudget, type BudgetPort } from './budget.js';
+import { BranchBudgetExceeded, BranchClosed, BudgetExceeded, DeadlineExceeded, type BranchBudget, type BudgetPort } from './budget.js';
 import type { CallbackManager } from './callback-tools.js';
 import { CallbackRefused, type CallbackArgCode } from './callback/types.js';
 import type { Candidates, Verification } from './candidate.js';
@@ -53,6 +53,8 @@ export interface Services {
   run: string; runDir: string; skillRoot: string; trace: Trace; budget: BudgetPort; secrets: readonly string[];
   jobs: JobManager; callbacks: CallbackManager; candidates: Candidates; experience: Experience; deployment: DeploymentSettings;
   toolImageSummary?: string; hasToolImage: boolean;
+  /** 某次 HTTP 請求無法確認底層連線與寫入已結束：名額保留不歸還，run 記為清理失敗。 */
+  onHttpCleanupUnknown?: (paced: boolean) => void;
 }
 /** 一道題的共享狀態。 */
 export interface ChallengeState {
@@ -115,6 +117,7 @@ export function refusalText(error: unknown): string {
   if (error instanceof BudgetExceeded) return denied(error.limit === 'maxToolJobs' ? 'no job.run left in this run; other tools stay available' : error.message);
   if (error instanceof BranchBudgetExceeded) return denied('branch time is almost up; call ctf_branch_report now');
   if (error instanceof BranchClosed) return denied(error.message);
+  if (error instanceof DeadlineExceeded) return denied('timeout');
   if (error instanceof CallbackRefused) return denied(error.code, error.argCode ? `callback_arg=${error.argCode}: ${CALLBACK_HINTS[error.argCode]}` : error.detail ? `limit ${error.detail.limit}; close a channel you no longer need` : undefined);
   if (error instanceof WorkspaceRefused) return denied(error.code, error.hint);
   if (error instanceof HttpRefused) {
@@ -333,13 +336,22 @@ function httpTools(s: Services, b: SessionBinding, mode: HttpMode = 'full'): Too
   };
   const send = async (args: Record<string, unknown>, call: ToolCall, suffix = '') => {
     const captured: { bytes: Buffer; complete: boolean; http: HttpResponseFacts }[] = [];
-    const release = s.budget.admitHttp(b.state.challenge.id, args.body_pacing !== undefined);
+    const pacedRequest = args.body_pacing !== undefined;
+    const release = s.budget.admitHttp(b.state.challenge.id, pacedRequest);
     if (typeof release === 'string') throw new HttpRefused(release);
-    const response = await adapter.request(args, {
-      run: s.run, sessionID: b.session, callID: call.id + suffix, signal: call.signal, deadline: call.deadline,
-      capture: (bytes, complete, http) => { captured.push({ bytes, complete, http }); },
-      admitHop: origin => s.budget.admitHop(new URL(origin ?? entries[0]!.url).origin)
-    }).finally(release);
+    let confirmed: boolean | undefined;
+    let response: Awaited<ReturnType<typeof adapter.request>>;
+    try {
+      response = await adapter.request(args, {
+        run: s.run, sessionID: b.session, callID: call.id + suffix, signal: call.signal, deadline: call.deadline,
+        capture: (bytes, complete, http) => { captured.push({ bytes, complete, http }); },
+        admitHop: origin => s.budget.admitHop(new URL(origin ?? entries[0]!.url).origin),
+        onCleanup: ok => { confirmed = ok; }
+      });
+    } finally {
+      // 只有 adapter 確認請求與寫入都結束才歸還名額；上層返回、拒絕或 destroy() 都不算。
+      if (confirmed) release(); else s.onHttpCleanupUnknown?.(pacedRequest);
+    }
     const last = captured.at(-1);
     if (!last) throw new HttpRefused('http capture');
     const resource = randomUUID();

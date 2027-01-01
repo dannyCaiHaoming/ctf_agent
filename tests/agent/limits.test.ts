@@ -1,15 +1,21 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { RunBudget } from '../../apps/launcher/src/budget.js';
 import { launch } from '../../apps/launcher/src/launch.js';
+import { createModelRuntime, ModelTransport, RequestSemaphore, type ModelGateway } from '../../apps/launcher/src/model-stream.js';
+import { loadPiConfig } from '../../apps/launcher/src/pi-config.js';
+import { loadReleaseProfile } from '../../apps/launcher/src/profile.js';
+import { Trace } from '../../apps/launcher/src/trace.js';
 import { offlineTask, solvingModel } from '../../fixtures/offline-task.js';
 import { calledTools, lastResult, startScriptedModel, systemText, type ChatRequest, type ScriptedReply } from '../../fixtures/scripted-model.js';
 import type { CompletionJudge } from '../../apps/launcher/src/completion-tools.js';
 import { RunView } from '../../scripts/trace.js';
+import { sleep } from '../helpers/async-utils.js';
 import { call, offlineRun } from '../helpers/run.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
 
-const temp = useTempCleanup();
+const temp = useTempCleanup({ after: () => { vi.restoreAllMocks(); } });
 const forever = () => call('ctf_workspace_list', {});
 
 it('模型呼叫上限：達到後停止，不再送出任何請求', async () => {
@@ -285,4 +291,78 @@ it('每題三份上限：規則 3 命中但被優先序擠出，只記 retrieval
   expect(deferred).toHaveLength(1);
   expect(deferred[0]).toMatchObject({ trigger: 'tool_fingerprint', source: 'skill', item: 'web-exploitation/references/file-write-to-exec.md', reason: 'challenge_limit' });
   expect(JSON.stringify(model.requests.map(request => request.body.messages))).not.toContain('### web-exploitation/references/file-write-to-exec.md');
+});
+
+/** 讓單調時鐘可以被往前撥：模擬截止已過、但截止計時器還沒執行。 */
+function steerClock() {
+  const real = performance.now.bind(performance);
+  let skew = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => real() + skew);
+  return () => { skew = 120_000; };
+}
+
+it.each(['排隊取得名額之後', '准入預留之後、送出之前'] as const)('硬截止在%s才過且計時器尚未觸發：不送出、不記帳、不重試，停止原因是 deadline', async moment => {
+  const expire = steerClock();
+  if (moment === '排隊取得名額之後') {
+    const acquire = RequestSemaphore.prototype.acquire;
+    vi.spyOn(RequestSemaphore.prototype, 'acquire').mockImplementation(async function (this: RequestSemaphore, signal?: AbortSignal) {
+      const release = await acquire.call(this, signal);
+      expire();
+      return release;
+    });
+  } else {
+    const admit = RunBudget.prototype.admitModelCall;
+    vi.spyOn(RunBudget.prototype, 'admitModelCall').mockImplementation(function (this: RunBudget, wanted: number) {
+      const cap = admit.call(this, wanted);
+      expire();
+      return cap;
+    });
+  }
+  const fetched = vi.spyOn(globalThis, 'fetch');
+  const { result, received, state, view } = await offlineRun(temp, () => ({ text: '停止' }), { budget: { maxConcurrentModelRequests: 1, maxProviderRetries: 2 } });
+  expect(result).toMatchObject({ code: 1, status: 'deadline_exceeded' });
+  expect(fetched).not.toHaveBeenCalled();
+  expect(received).toEqual([]);
+  expect(state).toMatchObject({ stopReason: 'deadline', modelRequests: 0, problems: [], usage: { modelCalls: 0, observableTokens: 0, usageUnavailable: 0 } });
+  expect(view.events.filter(e => e.type === 'model.request')).toEqual([]);
+  const responses = view.events.filter(e => e.type === 'model.response');
+  expect(responses).toHaveLength(1);
+  expect(responses[0]).toMatchObject({ sent: false, cancelled: true, finishReason: 'aborted' });
+});
+
+it('中止後傳輸層尚未回報停下：排隊中的請求不能提早取得名額，回報後只歸還一次', async () => {
+  const model = await startScriptedModel(() => ({ text: '停止' }));
+  temp.register(() => model.close());
+  const dir = temp.tempDir('gateway-'), task = await offlineTask(dir, model.url);
+  const { budget } = await loadReleaseProfile(task.profile!), pi = await loadPiConfig(join(dir, 'pi.json'));
+  // 第一次嘗試交給不主動回呼的 dispatcher：fetch 會隨中止而拒絕，但傳輸層要到測試放行才回報停下。
+  const stuck: Array<{ onError(error: Error): void }> = [];
+  vi.spyOn(ModelTransport.prototype, 'dispatcherFor').mockImplementationOnce(() => ({
+    compose: (wrap: (dispatch: (options: unknown, handler: { onError(error: Error): void }) => boolean) => unknown) => ({ dispatch: wrap((_options, handler) => { stuck.push(handler); return true; }) })
+  }) as never);
+  const slots = new RequestSemaphore(1), trace = new Trace(temp.tempDir('gateway-trace-'), []);
+  temp.register(() => trace.close());
+  const gateway: ModelGateway = { requests: 0, trace, budget: new RunBudget(budget, Date.now() + 60_000), providers: pi.providers, timeouts: {}, semaphore: slots };
+  const runtime = await createModelRuntime(gateway, { session: 's', role: 'solver', challenge: 'c', kind: () => 'turn', onRequest: () => {}, onResponse: () => {}, onFatal: () => {} });
+  const send = (signal?: AbortSignal) => runtime.streamSimple(runtime.getModel('scripted', 'demo')!, { messages: [{ role: 'user', content: '題目', timestamp: Date.now() }] }, signal ? { signal } : {}).result();
+
+  const cancel = new AbortController(), first = send(cancel.signal);
+  while (!stuck.length) await sleep(5);
+  const second = send();
+  cancel.abort();
+  expect((await first).stopReason).toBe('aborted');
+  // 超過中止寬限仍不交出名額。
+  await sleep(700);
+  expect(model.requests).toEqual([]);
+
+  try { stuck[0]!.onError(new Error('synthetic transport stop')); } catch { /* fetch 端早已結束 */ }
+  expect((await second).stopReason).toBe('stop');
+  // 只歸還一次：容量仍是 1。
+  const release = await slots.acquire();
+  let extra = false;
+  const queued = slots.acquire().then(done => { extra = true; done(); });
+  await sleep(20);
+  expect(extra).toBe(false);
+  release();
+  await queued;
 });

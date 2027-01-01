@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { Socket } from 'node:net';
+import { join } from 'node:path';
 import { LocalPassiveCallbackBackend } from '../../apps/launcher/src/callback/local-backend.js';
 import { CONNECTION_TIMEOUT_MS, MAX_EVENT_BYTES } from '../../apps/launcher/src/callback/types.js';
+import { sleep } from '../helpers/async-utils.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
-import { localCallbackBackend, openTcp as openTcpOn, realTempDir, trackedCallbackManager } from '../helpers/net.js';
+import { localCallbackBackend, openTcp as openTcpOn, portRefused, realTempDir, trackedCallbackManager } from '../helpers/net.js';
 
 
 // r27 static TCP callback replies (V17-P3): one configured reply per received chunk, reply-table bounds, and the TCP close
@@ -135,5 +137,43 @@ describe('r27 callback respond: static TCP replies and close facts', () => {
     expect(httpPoll.events[0]).toMatchObject({ closeReason: 'peer_end', bodyTruncated: false, totalBytesReceived: 1, responseStatus: 200, serveOutcome: 'default_empty_200' });
     expect(tcpPoll.events[0]).not.toHaveProperty('responseStatus');
     expect(tcpPoll.events[0]).not.toHaveProperty('serveOutcome');
+  });
+});
+
+describe('合計連線上限', () => {
+  /** 稍等後仍開著的連線數；被拒的連線會立刻收到對端關閉。閒置連線 5 秒後才逾時，量測遠早於此。 */
+  const live = async (sockets: Socket[]) => { await sleep(150); return sockets.filter(s => !s.destroyed && !s.readableEnded).length; };
+  const many = (port: number, count: number) => Promise.all(Array.from({ length: count }, () => openTcp(port)));
+
+  it('單一 backend 的 HTTP 與多條 TCP 通道合計最多 16，socket 關閉後才再接受', async () => {
+    const backend = localBackend();
+    const http = await backend.createChannel({ protocol: 'http' }), one = await backend.createChannel({ protocol: 'tcp' }), two = await backend.createChannel({ protocol: 'tcp' });
+    const sockets = [...await many(http.port, 6), ...await many(one.port, 5), ...await many(two.port, 5)];
+    expect(await live(sockets)).toBe(16);
+    expect(await live([await openTcp(http.port), await openTcp(one.port)])).toBe(0);
+    sockets[0]!.destroy();
+    await sleep(150);
+    expect(await live([await openTcp(two.port)])).toBe(1);
+    expect(await live([await openTcp(http.port)])).toBe(0);
+  });
+
+  it('兩個分配後的 manager 各自只接受自己的份額、合計不超過 16；關閉一個不影響另一個', async () => {
+    const dir = realTempDir(temp, 'cb-share-');
+    const open = async (run: string) => {
+      const manager = trackedCallbackManager(temp, { config: localAllowed, runLimits: { active: 8, created: 64, connections: 8 } });
+      const binding = { run, challengeId: run, sessionID: run, callbacksDir: join(dir, run) };
+      const http = await manager.create(binding, { protocol: 'http' }), tcp = await manager.create(binding, { protocol: 'tcp' });
+      return { manager, ports: [http.port, tcp.port] as const };
+    };
+    const a = await open('a'), b = await open('b');
+    const socketsA = [...await many(a.ports[0], 5), ...await many(a.ports[1], 5)], socketsB = [...await many(b.ports[0], 5), ...await many(b.ports[1], 5)];
+    expect([await live(socketsA), await live(socketsB)]).toEqual([8, 8]);
+    await a.manager.closeAll();
+    expect([await live(socketsA), await live(socketsB)]).toEqual([0, 8]);
+    expect(await portRefused(a.ports[0])).toBe(true);
+    expect(await live([await openTcp(b.ports[1])])).toBe(0);
+    socketsB.find(s => !s.destroyed && !s.readableEnded)!.destroy();
+    await sleep(150);
+    expect(await live([await openTcp(b.ports[1])])).toBe(1);
   });
 });

@@ -46,9 +46,31 @@ export function formatProgressLine(s: ProgressSnapshot): string {
     + ` challenges=${s.challenges.map(c => `${c.id}:${c.state}`).join(',')}`;
 }
 
+/** 同一個 sink 的回報器共用一個 `error` listener；並行的 run 不會讓 stderr 上的 listener 隨 run 數增加。 */
+interface SinkSubscription { reporters: Set<() => void>; onError: (error: Error) => void }
+const subscriptions = new WeakMap<ProgressSink, SinkSubscription>();
+
+/** 加入 sink 的訂閱；回傳離開函式。最後一個回報器離開時才移除 listener。 */
+function subscribe(sink: ProgressSink, onError: () => void): () => void {
+  let subscription = subscriptions.get(sink);
+  if (!subscription) {
+    const reporters = new Set<() => void>();
+    subscription = { reporters, onError: () => { for (const notify of [...reporters]) notify(); } };
+    subscriptions.set(sink, subscription);
+    sink.on('error', subscription.onError);
+  }
+  const { reporters, onError: listener } = subscription;
+  reporters.add(onError);
+  return () => {
+    if (!reporters.delete(onError) || reporters.size) return;
+    subscriptions.delete(sink);
+    sink.off('error', listener);
+  };
+}
+
 /**
  * 不變量：
- * - 同時最多一個在途寫入。讀端停滯時之後的週期直接跳過，不堆積。
+ * - 每個回報器同時最多一個在途寫入。讀端停滯時之後的週期直接跳過，不堆積。
  * - Writable 寫入失敗時先呼叫回呼，之後才發 `error` 事件。監聽要保留到事件收到（或確定不會有）為止，
  *   否則事件沒有接收者，行程會以未捕捉例外結束。
  * - `stop()` 不等待在途寫入；監聽改由回呼或 `error` 事件收尾。
@@ -60,7 +82,6 @@ export function startProgressReporter(options: ProgressReporterOptions): Progres
 
   /** 不再寫出；監聽是否移除由呼叫端決定。 */
   const halt = () => { stopped = true; clearInterval(timer); };
-  const detach = () => { sink.off('error', onError); };
   const stop = () => {
     halt();
     if (!inFlight && !awaitingError) detach();
@@ -96,6 +117,6 @@ export function startProgressReporter(options: ProgressReporterOptions): Progres
   const timer = setInterval(tick, intervalMs);
   // 進展回報不能讓行程留著。
   timer.unref();
-  sink.on('error', onError);
+  const detach = subscribe(sink, onError);
   return { stop };
 }

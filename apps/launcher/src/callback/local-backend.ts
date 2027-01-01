@@ -8,7 +8,7 @@ import { isWildcardBind } from '../profile.js';
 import { capHeaders } from '../preview.js';
 import { capUtf8 } from './redact.js';
 import {
-  CallbackRefused, CLOSE_GRACE_MS, CONNECTION_TIMEOUT_MS, MAX_CHANNEL_TOTAL_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_EVENT_BYTES, MAX_EVENTS_PER_CHANNEL,
+  CallbackCreateFailure, CallbackRefused, CLOSE_GRACE_MS, CONNECTION_TIMEOUT_MS, MAX_CHANNEL_TOTAL_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_EVENT_BYTES, MAX_EVENTS_PER_CHANNEL,
   MAX_HEADERS_BYTES, MAX_PATH_BYTES, MAX_STATIC_HTTP_SERVES_PER_CHANNEL, MAX_TCP_EXCHANGES, type CallbackBackend,
   type CallbackChannelStat, type CallbackCloseReason, type CallbackEventServeOutcome, type CallbackPollResult, type HttpStaticResponse, type HttpStaticRoute, type RawCallbackEvent, type TcpExchangeRecord, type TcpFraming
 } from './types.js';
@@ -84,23 +84,49 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
   private readonly configuredTcpPort: number;
   private readonly advertiseHost: string;
   private readonly listenGate?: CallbackListenGate;
+  private readonly maxConnections: number;
   private httpServer?: HttpServer;
   private httpBoundPort?: number;
   private httpStartPromise?: Promise<{ host: string; port: number }>;
   private readonly httpSockets = new Set<Socket>();
+  /** HTTP 與所有 TCP 通道合計接受中的連線；只在 socket `close` 時移除。 */
+  private readonly accepted = new Set<Socket>();
+  /** 尚未發出 `close` 事件的 listener（含啟動中的）；固定埠是否釋放只看它。 */
+  private readonly listening = new Map<HttpServer | NetServer, 'http' | 'tcp'>();
   private readonly httpChannels = new Map<string, LocalChannelState>();
   private readonly allChannels = new Map<string, LocalChannelState>();
   private closedAll = false;
   private pendingHttpStart?: PendingStart<HttpServer>;
   private readonly pendingTcpStarts = new Set<PendingStart<NetServer>>();
 
-  constructor(options: { bindHost?: string; httpPort?: number; tcpPort?: number; advertiseHost?: string; listenGate?: CallbackListenGate } = {}) {
+  constructor(options: { bindHost?: string; httpPort?: number; tcpPort?: number; advertiseHost?: string; listenGate?: CallbackListenGate;
+    /** Accepted connections allowed across the HTTP server and every TCP channel together. */
+    maxConnections?: number } = {}) {
+    this.maxConnections = options.maxConnections ?? MAX_CONCURRENT_CONNECTIONS;
     this.bindHost = options.bindHost ?? '127.0.0.1';
     this.configuredHttpPort = options.httpPort ?? 0;
     this.configuredTcpPort = options.tcpPort ?? 0;
     const rawAdvertise = options.advertiseHost ?? this.bindHost;
     this.advertiseHost = isWildcardBind(rawAdvertise) ? '127.0.0.1' : rawAdvertise;
     this.listenGate = options.listenGate;
+  }
+
+  /** 合計名額內才接受；名額在 socket 真正關閉時才歸還。 */
+  private accept(socket: Socket): boolean {
+    if (this.accepted.size >= this.maxConnections) return false;
+    this.accepted.add(socket);
+    socket.once('close', () => this.accepted.delete(socket));
+    return true;
+  }
+
+  private track(server: HttpServer | NetServer, kind: 'http' | 'tcp'): void {
+    this.listening.set(server, kind);
+    server.once('close', () => this.listening.delete(server));
+  }
+
+  heldFixedPorts(): { http: boolean; tcp: boolean } {
+    const kinds = new Set(this.listening.values());
+    return { http: this.configuredHttpPort > 0 && kinds.has('http'), tcp: this.configuredTcpPort > 0 && kinds.has('tcp') };
   }
 
   private wake(channel: LocalChannelState): void {
@@ -158,6 +184,7 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     if (this.httpStartPromise) return this.httpStartPromise;
     const promise = new Promise<{ host: string; port: number }>((resolve, reject) => {
       const server = createHttpServer((req, res) => this.handleHttpRequest(req, res));
+      this.track(server, 'http');
       let settled = false;
       const entry: PendingStart<HttpServer> = {
         server,
@@ -185,7 +212,7 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
       };
       this.pendingHttpStart = entry;
       server.on('connection', socket => {
-        if (this.closedAll || this.httpSockets.size >= MAX_CONCURRENT_CONNECTIONS) { socket.destroy(); return; }
+        if (this.closedAll || !this.accept(socket)) { socket.destroy(); return; }
         this.httpSockets.add(socket);
         socket.setTimeout(CONNECTION_TIMEOUT_MS);
         // Prepended: Node's own HTTP timeout listener destroys the socket, and the request must be settled as `timeout` first.
@@ -350,7 +377,7 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     const sockets = new Set<Socket>();
     channel.tcpSockets = sockets;
     const server = createNetServer(socket => {
-      if (channel.closed || sockets.size >= MAX_CONCURRENT_CONNECTIONS) { socket.destroy(); return; }
+      if (channel.closed || !this.accept(socket)) { socket.destroy(); return; }
       sockets.add(socket);
       channel.activeTcp.add(socket);
       const acceptedAt = performance.now();
@@ -452,6 +479,7 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
       });
       if (framing?.sendFirstOnConnect) queueReply();
     });
+    this.track(server, 'tcp');
     channel.tcpServer = server;
     return new Promise<number>((resolve, reject) => {
       let settled = false;
@@ -501,6 +529,15 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
   }
 
   async createChannel(input: { protocol: 'http' | 'tcp'; responses?: Buffer[]; tcpFraming?: TcpFraming; httpResponse?: HttpStaticResponse; httpRoutes?: HttpStaticRoute[] }): Promise<{ token: string; url?: string; host: string; port: number }> {
+    // 本機 backend 只在通道登記成功時回傳；它自己的拒絕都發生在登記之前，可以確定沒有建立通道。
+    try { return await this.openChannel(input); }
+    catch (error) {
+      if (error instanceof CallbackRefused && !(error instanceof CallbackCreateFailure)) throw new CallbackCreateFailure(error.code, 'not_created');
+      throw error;
+    }
+  }
+
+  private async openChannel(input: { protocol: 'http' | 'tcp'; responses?: Buffer[]; tcpFraming?: TcpFraming; httpResponse?: HttpStaticResponse; httpRoutes?: HttpStaticRoute[] }): Promise<{ token: string; url?: string; host: string; port: number }> {
     if (this.closedAll) throw new CallbackRefused('callback backend');
     if ((input.httpResponse !== undefined || input.httpRoutes !== undefined) && input.protocol !== 'http') throw new CallbackRefused('callback backend');
     if (input.httpResponse !== undefined && input.httpRoutes !== undefined) throw new CallbackRefused('callback backend');

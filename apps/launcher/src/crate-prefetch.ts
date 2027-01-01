@@ -1,21 +1,25 @@
 // Before the run clock starts, fetch the crates.io packages a challenge's own Cargo.lock
 // pins, check each against the lockfile checksum, and hand them to jobs as a read-only offline Cargo source.
 // Untrusted archives and .crate files are only read inside a no-network tool container; the host downloads and hashes.
-import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
+import type { PrefetchRunLimits } from './allocation.js';
+import { execUntilClosed } from './dep-prefetch/archive.js';
+import { openSeed, readCacheFile, readSeed } from './dep-prefetch/files.js';
+import { ALLOCATION_ZERO, ByteMeter, DepPrefetchFailed } from './dep-prefetch/types.js';
 
 export const CRATES_MOUNT = '/opt/ctf-crates';
 export const CARGO_CONFIG_MOUNT = '/.cargo/config.toml';
 const CRATES_IO = 'registry+https://github.com/rust-lang/crates.io-index';
-const LIMITS = { lockfiles: 16, lockfileBytes: 1 << 20, lockfileTotal: 8 << 20, crates: 2000, crateBytes: 64 << 20, totalBytes: 1 << 30 };
+export const CRATE_LIMITS = { lockfiles: 16, lockfileBytes: 1 << 20, lockfileTotal: 8 << 20, crates: 2000, crateBytes: 64 << 20, totalBytes: 1 << 30 } as const;
 
 export interface LockPackage { name: string; version: string; source?: string; checksum?: string }
 export interface Crate { name: string; version: string; checksum: string }
 export interface Mount { source: string; target: string }
-export interface Lockfile { challenge: string; path: string; content: string }
+/** `bytes` 是材料內的原始大小；省略時以 `content` 的 UTF-8 長度計。 */
+export interface Lockfile { challenge: string; path: string; content: string; bytes?: number }
+export type CrateLimits = Pick<PrefetchRunLimits, 'lockfiles' | 'lockfileTotal' | 'crates' | 'crateTotalBytes'>;
 
 /** Minimal Cargo.lock reader: the lockfile version and each [[package]]'s name, version, source and checksum. */
 export function parseCargoLock(text: string): { version: number | null; packages: LockPackage[] } {
@@ -120,8 +124,14 @@ print(len(crates))
 export interface PrefetchOptions {
   image: string;
   materials: Array<{ challenge: string; dir: string }>;
+  /** 本次預取可寫的快取；容器只讀它。 */
   cacheDir: string;
+  /** 唯讀預熱來源：只查不寫，接受的成品複製到 `cacheDir`。 */
+  seedCacheDir?: string;
   stateDir: string;
+  /** 本題累積上限；省略即全部上限。 */
+  limits?: CrateLimits;
+  signal?: AbortSignal;
   fetch?: (url: string) => Promise<Uint8Array>;
   docker?: string;
   /** Test seam: replaces the container-side lockfile search. */
@@ -142,36 +152,69 @@ export interface PrefetchRecord {
   mounts: Mount[];
 }
 
-const run = promisify(execFile);
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
-async function defaultFetch(url: string): Promise<Uint8Array> {
-  const r = await fetch(url, { headers: { 'user-agent': 'ctf-agent-launcher' }, signal: AbortSignal.timeout(120_000) });
-  if (!r.ok) throw new PrefetchFailed('download');
-  return new Uint8Array(await r.arrayBuffer());
+/** 串流讀取：超過單件上限或本題剩餘額度時立即中止，已接受的位元組照計。 */
+async function defaultFetch(url: string, accept: (bytes: number) => void, signal: AbortSignal | undefined): Promise<Uint8Array> {
+  const timeout = AbortSignal.timeout(120_000);
+  const r = await fetch(url, { headers: { 'user-agent': 'ctf-agent-launcher' }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+  if (!r.ok || !r.body) throw new PrefetchFailed('download');
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of r.body as AsyncIterable<Uint8Array>) {
+    total += chunk.length;
+    if (total > CRATE_LIMITS.crateBytes) throw new PrefetchFailed('limit');
+    accept(chunk.length);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
 }
 
-export async function findLockfiles(image: string, materials: PrefetchOptions['materials'], docker = 'docker'): Promise<{ files: Lockfile[]; skipped: number }> {
+/** 唯一暫存檔寫完再原子發布；只清自己的暫存檔。 */
+async function publishCrate(path: string, bytes: Uint8Array): Promise<void> {
+  const temp = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temp, bytes, { flag: 'wx' });
+    await rename(temp, path);
+  } finally { await rm(temp, { force: true }); }
+}
+
+const fullLimits: CrateLimits = {
+  lockfiles: CRATE_LIMITS.lockfiles, lockfileTotal: CRATE_LIMITS.lockfileTotal, crates: CRATE_LIMITS.crates, crateTotalBytes: CRATE_LIMITS.totalBytes
+};
+
+export async function findLockfiles(image: string, materials: PrefetchOptions['materials'], docker = 'docker', limits: CrateLimits = fullLimits, signal?: AbortSignal): Promise<{ files: Lockfile[]; skipped: number }> {
   const mounts = materials.flatMap((m, i) => ['-v', `${m.dir}:/m/${i}:ro`]);
-  const { stdout } = await run(docker, ['run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', ...mounts,
-    image, 'python3', '-I', '-c', FIND_SCRIPT, String(LIMITS.lockfiles), String(LIMITS.lockfileBytes), String(LIMITS.lockfileTotal),
-    ...materials.map((_, i) => `/m/${i}`)], { maxBuffer: LIMITS.lockfileTotal * 2 + (1 << 20) });
+  const stdout = await execUntilClosed(docker, ['run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', ...mounts,
+    image, 'python3', '-I', '-c', FIND_SCRIPT, String(limits.lockfiles), String(CRATE_LIMITS.lockfileBytes), String(limits.lockfileTotal),
+    ...materials.map((_, i) => `/m/${i}`)], { maxBuffer: limits.lockfileTotal * 2 + (1 << 20), signal });
   const parsed = JSON.parse(stdout) as { files: Array<{ root: string; path: string; content: string }>; skipped: number };
-  return { skipped: parsed.skipped, files: parsed.files.map(f => ({ challenge: materials[Number(f.root.slice(3))]!.challenge, path: f.path,
-    content: Buffer.from(f.content, 'base64').toString('utf8') })) };
+  return { skipped: parsed.skipped, files: parsed.files.map(f => {
+    const content = Buffer.from(f.content, 'base64');
+    return { challenge: materials[Number(f.root.slice(3))]!.challenge, path: f.path, content: content.toString('utf8'), bytes: content.length };
+  }) };
 }
 
 /** Never throws for an ordinary failure: the run continues without the mounts and the record says why. */
 export async function prefetchCrates(options: PrefetchOptions): Promise<PrefetchRecord> {
-  const started = Date.now(), docker = options.docker ?? 'docker', get = options.fetch ?? defaultFetch;
+  const started = Date.now(), docker = options.docker ?? 'docker', limits = options.limits ?? fullLimits, { signal } = options;
   const record: PrefetchRecord = { result: 'skipped', lockfiles: [], lockfilesSkipped: 0, crates: 0, downloaded: 0, cacheHits: 0, bytes: 0,
     skipped: { path: 0, git: 0, otherRegistry: 0, missingChecksum: 0 }, durationMs: 0, mounts: [] };
   const done = (result: PrefetchRecord['result'], reason?: string) => ({ ...record, result, ...(reason ? { reason } : {}), durationMs: Date.now() - started,
     ...(result === 'ready' ? {} : { mounts: [] }) });
+  // 零份額不可退回預設值：整類不做。
+  if (!limits.lockfiles || !limits.lockfileTotal || !limits.crates || !limits.crateTotalBytes) return done('skipped', ALLOCATION_ZERO);
+  const meter = new ByteMeter(limits.crateTotalBytes);
+  const accept = (bytes: number) => { if (!meter.take(bytes)) throw new PrefetchFailed('limit'); };
   try {
-    const found = await (options.find ?? ((i, m) => findLockfiles(i, m, docker)))(options.image, options.materials);
+    const found = await (options.find ?? ((i, m) => findLockfiles(i, m, docker, limits, signal)))(options.image, options.materials);
     record.lockfilesSkipped = found.skipped;
     if (!found.files.length) return done('skipped', 'no Cargo.lock in materials');
+    // 容器內的掃描上限之外，host 再查一次回傳資料。
+    const sizes = found.files.map(f => f.bytes ?? Buffer.byteLength(f.content));
+    if (found.files.length > limits.lockfiles || sizes.some(n => n > CRATE_LIMITS.lockfileBytes) || sizes.reduce((a, b) => a + b, 0) > limits.lockfileTotal) {
+      return done('failed', 'limit');
+    }
     const packages: LockPackage[] = [];
     for (const f of found.files) {
       const lock = parseCargoLock(f.content);
@@ -181,37 +224,57 @@ export async function prefetchCrates(options: PrefetchOptions): Promise<Prefetch
     const { crates, skipped } = selectRegistryCrates(packages);
     record.skipped = skipped; record.crates = crates.length;
     if (!crates.length) return done('skipped', 'no crates.io packages');
-    if (crates.length > LIMITS.crates) return done('failed', 'limit');
+    if (crates.length > limits.crates) return done('failed', 'limit');
     await mkdir(options.cacheDir, { recursive: true });
+    const seed = await openSeed(options.seedCacheDir, options.cacheDir);
     for (const c of crates) {
-      const cached = join(options.cacheDir, `${c.checksum}.crate`);
-      const existing = await readFile(cached).catch(() => undefined);
+      signal?.throwIfAborted();
+      const name = `${c.checksum}.crate`, cached = join(options.cacheDir, name);
+      const existing = await readCacheFile(cached, CRATE_LIMITS.crateBytes);
+      if (existing === 'too_large') return done('failed', 'limit');
       let bytes: Uint8Array;
-      if (existing && sha256(existing) === c.checksum) { bytes = existing; record.cacheHits++; }
-      else {
-        bytes = await get(`https://static.crates.io/crates/${c.name}/${c.name}-${c.version}.crate`);
-        if (bytes.length > LIMITS.crateBytes) return done('failed', 'limit');
-        if (sha256(bytes) !== c.checksum) return done('failed', 'checksum mismatch');
-        const temp = `${cached}.${process.pid}.tmp`;
-        await writeFile(temp, bytes); await rename(temp, cached);
-        record.downloaded++;
+      if (existing && sha256(existing) === c.checksum) {
+        accept(existing.length);
+        bytes = existing;
+        record.cacheHits++;
+      } else {
+        const seeded = seed ? await readSeed(seed, name, CRATE_LIMITS.crateBytes) : undefined;
+        // 超額的預熱成品直接拒絕，不改走下載繞過。
+        if (seeded === 'too_large') return done('failed', 'limit');
+        if (seeded && sha256(seeded) === c.checksum) {
+          accept(seeded.length);
+          await publishCrate(cached, seeded);
+          bytes = seeded;
+          record.cacheHits++;
+        } else {
+          const url = `https://static.crates.io/crates/${c.name}/${c.name}-${c.version}.crate`;
+          if (options.fetch) {
+            bytes = await options.fetch(url);
+            if (bytes.length > CRATE_LIMITS.crateBytes) return done('failed', 'limit');
+            accept(bytes.length);
+          } else bytes = await defaultFetch(url, accept, signal);
+          if (sha256(bytes) !== c.checksum) return done('failed', 'checksum mismatch');
+          await publishCrate(cached, bytes);
+          record.downloaded++;
+        }
       }
       record.bytes += bytes.length;
-      if (record.bytes > LIMITS.totalBytes) return done('failed', 'limit');
     }
     const root = join(options.stateDir, 'crates'), vendor = join(root, 'vendor'), config = join(root, 'config.toml');
     await rm(root, { recursive: true, force: true }); await mkdir(vendor, { recursive: true });
     const uid = process.getuid?.(), gid = process.getgid?.();
-    const child = execFile(docker, ['run', '--rm', '-i', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-      ...(uid !== undefined && gid !== undefined ? ['--user', `${uid}:${gid}`] : []),
-      '-v', `${options.cacheDir}:/cache:ro`, '-v', `${vendor}:/vendor`, options.image, 'python3', '-I', '-c', EXTRACT_SCRIPT]);
-    const exited = new Promise<number | null>(r => child.on('close', r));
-    child.stdin!.end(JSON.stringify(crates));
-    if (await exited !== 0) { await rm(root, { recursive: true, force: true }); return done('failed', 'unpack'); }
+    try {
+      await execUntilClosed(docker, ['run', '--rm', '-i', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+        ...(uid !== undefined && gid !== undefined ? ['--user', `${uid}:${gid}`] : []),
+        '-v', `${options.cacheDir}:/cache:ro`, '-v', `${vendor}:/vendor`, options.image, 'python3', '-I', '-c', EXTRACT_SCRIPT
+      ], { maxBuffer: 1 << 20, input: JSON.stringify(crates), signal });
+    } catch {
+      await rm(root, { recursive: true, force: true }); signal?.throwIfAborted(); return done('failed', 'unpack');
+    }
     await writeFile(config, cargoConfig());
     record.mounts = [{ source: vendor, target: CRATES_MOUNT }, { source: config, target: CARGO_CONFIG_MOUNT }];
     return done('ready');
   } catch (cause) {
-    return done('failed', cause instanceof PrefetchFailed ? cause.reason : 'error');
+    return done('failed', signal?.aborted ? 'cancelled' : cause instanceof PrefetchFailed || cause instanceof DepPrefetchFailed ? cause.reason : 'error');
   }
 }

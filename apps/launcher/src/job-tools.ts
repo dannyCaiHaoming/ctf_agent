@@ -153,6 +153,12 @@ export function containerLimitArgs(overrides: Partial<ContainerLimits> = {}): st
 }
 
 /**
+ * 一個 run 實例的容器名稱前綴。附 host 產生的實例 UUID：同行程的兩個 run 即使在不同資料根用了相同 run id，
+ * 也不會撞名，回收只會動到自己建立的容器。
+ */
+export const containerPrefix = (runId: string): string => `ctf-${runId}-${randomUUID()}`;
+
+/**
  * One container per solving session, created at its first job and reused until `removeAll` at the end of the run.
  * `--init` reaps orphans, so a cancelled group leaves no zombie members; materials and published are read-only.
  * Network defaults to none: job network scope is still open.
@@ -555,6 +561,8 @@ export class JobManager {
       while (stateOf() === 'running') {
         const index = next++;
         if (index >= probes.length) return;
+        // 尚未啟動的 probe 在截止後不再開始，即使截止計時器還沒輪到。
+        if (operation && Date.now() >= operation.deadline) { requestStop('timed_out'); return; }
         await launch(index, probes[index]!);
       }
     };
@@ -650,6 +658,11 @@ export class JobManager {
     const job = this.own(binding, handle);
     if (!job.settled) return undefined;
     return { stdout: streamMetadata(job.stdout), stderr: streamMetadata(job.stderr) };
+  }
+
+  /** 仍無法確認行程已結束的 job 數；容器模式下容器確認移除後，其中的行程必然已結束。 */
+  unreaped(containersRemoved: boolean): number {
+    return [...this.jobs.values()].filter(job => job.reapIncomplete && !(containersRemoved && job.container)).length;
   }
 
   async cancelAll(sessionId?: string): Promise<void> {

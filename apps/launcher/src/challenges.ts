@@ -65,7 +65,12 @@ function parseTarget(id: string, value: unknown): ChallengeTarget {
   return { protocol, url: value.url, host: url.hostname.replace(/^\[|\]$/g, ''), port: url.port ? Number(url.port) : protocol === 'https' ? 443 : 80, ...(tls ? { tls } : {}) };
 }
 
-export async function loadChallengeList(path: string): Promise<ChallengeList> {
+/** 清單中一筆可定位的題目；欄位尚未解析。 */
+export interface ChallengeEntry { readonly index: number; readonly id: string; readonly raw: Readonly<Record<string, unknown>> }
+export interface ChallengeIndex { readonly path: string; readonly reachabilityTimeoutMs: number; readonly entries: readonly ChallengeEntry[] }
+
+/** 只驗證清單結構與唯一合法 id；其他欄位留到該題自己準備時才解析，一題寫錯不影響定位其他題。 */
+export async function loadChallengeIndex(path: string): Promise<ChallengeIndex> {
   if (!existsSync(path)) throw new Blocked(`challenge list does not exist: ${path}`);
   let raw: unknown;
   try { raw = JSON.parse(await readFile(path, 'utf8')); } catch { throw new Blocked(`challenge list is not valid JSON: ${path}`); }
@@ -75,57 +80,80 @@ export async function loadChallengeList(path: string): Promise<ChallengeList> {
   const timeout = raw.reachabilityTimeoutMs ?? DEFAULT_REACHABILITY_TIMEOUT_MS;
   if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) throw new Blocked('reachabilityTimeoutMs must be a positive number');
   if (!Array.isArray(raw.challenges) || raw.challenges.length === 0) throw new Blocked('challenge list is empty');
-  const base = dirname(resolve(path));
   const ids = new Set<string>();
-  const challenges: Challenge[] = [];
-  for (const entry of raw.challenges) {
+  const entries = raw.challenges.map((entry: unknown, index): ChallengeEntry => {
     if (!isObject(entry)) throw new Blocked('challenge entry must be an object');
-    const unknown = Object.keys(entry).filter(k => !FIELDS.has(k));
-    if (unknown.length) throw new Blocked(`challenge has unknown fields: ${unknown.join(', ')}`);
     const id = entry.id;
     if (typeof id !== 'string' || !/^[\w.-]+$/.test(id) || id.startsWith('.')) throw new Blocked(`invalid challenge id: ${String(id)}`);
     if (ids.has(id)) throw new Blocked(`duplicate challenge id: ${id}`);
     ids.add(id);
-    if (entry.title !== undefined && typeof entry.title !== 'string') throw new Blocked(`challenge ${id}: title must be a string`);
-    const challenge: Challenge = { id, ...(entry.title !== undefined ? { title: entry.title as string } : {}), materials: [] };
-    if (entry.statement !== undefined && entry.statementFile !== undefined) throw new Blocked(`challenge ${id}: statement and statementFile are mutually exclusive`);
-    if (entry.statement !== undefined) {
-      if (typeof entry.statement !== 'string' || !entry.statement.trim()) throw new Blocked(`challenge ${id}: statement must be a non-empty string`);
-      challenge.statement = { text: entry.statement };
-    }
-    if (entry.statementFile !== undefined) {
-      if (typeof entry.statementFile !== 'string' || !entry.statementFile) throw new Blocked(`challenge ${id}: statementFile must be a path`);
-      const file = resolve(base, entry.statementFile);
-      await requireRegularFile(file, `challenge ${id}: statement file`);
-      challenge.statement = { file };
-    }
-    if (entry.materials !== undefined) {
-      if (!Array.isArray(entry.materials) || entry.materials.some(m => typeof m !== 'string' || !m)) throw new Blocked(`challenge ${id}: materials must be a list of paths`);
-      for (const m of entry.materials as string[]) {
-        const file = resolve(base, m);
-        await requireRegularFile(file, `challenge ${id}: material`);
-        challenge.materials.push(file);
-      }
-    }
-    if (entry.target !== undefined) challenge.target = parseTarget(id, entry.target);
-    if (entry.extraTargets !== undefined) {
-      if (!challenge.target) throw new Blocked(`challenge ${id}: extraTargets requires a primary target`);
-      if (!Array.isArray(entry.extraTargets) || entry.extraTargets.length === 0 || entry.extraTargets.length > MAX_EXTRA_TARGETS) {
-        throw new Blocked(`challenge ${id}: extraTargets must be a non-empty array of at most ${MAX_EXTRA_TARGETS} targets`);
-      }
-      const seenTargets = new Set([targetIdentity(challenge.target)]);
-      challenge.extraTargets = entry.extraTargets.map(item => {
-        const parsed = parseTarget(id, item);
-        const key = targetIdentity(parsed);
-        if (seenTargets.has(key)) throw new Blocked(`challenge ${id}: duplicate target ${key}`);
-        seenTargets.add(key);
-        return parsed;
-      });
-    }
-    if (!challenge.statement && challenge.materials.length === 0 && !challenge.target) {
-      throw new Blocked(`challenge ${id}: needs at least one of statement, materials, target`);
-    }
+    return { index, id, raw: entry };
+  });
+  return { path: resolve(path), reachabilityTimeoutMs: timeout, entries };
+}
+
+/** 主目標在前；不合法時拋出與完整解析相同的拒絕。批次在任何子題工作前用它做 origin 規劃。 */
+export function parseEntryTargets(entry: ChallengeEntry): ChallengeTarget[] {
+  const { id, raw } = entry;
+  const primary = raw.target === undefined ? undefined : parseTarget(id, raw.target);
+  if (raw.extraTargets === undefined) return primary ? [primary] : [];
+  if (!primary) throw new Blocked(`challenge ${id}: extraTargets requires a primary target`);
+  if (!Array.isArray(raw.extraTargets) || raw.extraTargets.length === 0 || raw.extraTargets.length > MAX_EXTRA_TARGETS) {
+    throw new Blocked(`challenge ${id}: extraTargets must be a non-empty array of at most ${MAX_EXTRA_TARGETS} targets`);
+  }
+  const seenTargets = new Set([targetIdentity(primary)]);
+  return [primary, ...raw.extraTargets.map(item => {
+    const parsed = parseTarget(id, item);
+    const key = targetIdentity(parsed);
+    if (seenTargets.has(key)) throw new Blocked(`challenge ${id}: duplicate target ${key}`);
+    seenTargets.add(key);
+    return parsed;
+  })];
+}
+
+/** 純解析單筆題目（不碰檔案系統）；相對路徑以清單所在目錄 `baseDir` 解析。 */
+export function parseChallengeEntry(entry: ChallengeEntry, baseDir: string): Challenge {
+  const { id, raw } = entry;
+  const unknown = Object.keys(raw).filter(k => !FIELDS.has(k));
+  if (unknown.length) throw new Blocked(`challenge has unknown fields: ${unknown.join(', ')}`);
+  if (raw.title !== undefined && typeof raw.title !== 'string') throw new Blocked(`challenge ${id}: title must be a string`);
+  const challenge: Challenge = { id, ...(raw.title !== undefined ? { title: raw.title } : {}), materials: [] };
+  if (raw.statement !== undefined && raw.statementFile !== undefined) throw new Blocked(`challenge ${id}: statement and statementFile are mutually exclusive`);
+  if (raw.statement !== undefined) {
+    if (typeof raw.statement !== 'string' || !raw.statement.trim()) throw new Blocked(`challenge ${id}: statement must be a non-empty string`);
+    challenge.statement = { text: raw.statement };
+  }
+  if (raw.statementFile !== undefined) {
+    if (typeof raw.statementFile !== 'string' || !raw.statementFile) throw new Blocked(`challenge ${id}: statementFile must be a path`);
+    challenge.statement = { file: resolve(baseDir, raw.statementFile) };
+  }
+  if (raw.materials !== undefined) {
+    if (!Array.isArray(raw.materials) || raw.materials.some(m => typeof m !== 'string' || !m)) throw new Blocked(`challenge ${id}: materials must be a list of paths`);
+    challenge.materials = (raw.materials as string[]).map(m => resolve(baseDir, m));
+  }
+  const [target, ...extraTargets] = parseEntryTargets(entry);
+  if (target) challenge.target = target;
+  if (extraTargets.length) challenge.extraTargets = extraTargets;
+  if (!challenge.statement && challenge.materials.length === 0 && !challenge.target) {
+    throw new Blocked(`challenge ${id}: needs at least one of statement, materials, target`);
+  }
+  return challenge;
+}
+
+/** 題面檔與材料必須存在且是一般檔案（不接受符號連結）。 */
+export async function validateChallengeFiles(challenge: Challenge): Promise<void> {
+  if (challenge.statement?.file) await requireRegularFile(challenge.statement.file, `challenge ${challenge.id}: statement file`);
+  for (const file of challenge.materials) await requireRegularFile(file, `challenge ${challenge.id}: material`);
+}
+
+/** 全清單嚴格驗證（預取 CLI 用）：任何一題不合法就整份拒絕。 */
+export async function loadChallengeList(path: string): Promise<ChallengeList> {
+  const index = await loadChallengeIndex(path), base = dirname(index.path);
+  const challenges: Challenge[] = [];
+  for (const entry of index.entries) {
+    const challenge = parseChallengeEntry(entry, base);
+    await validateChallengeFiles(challenge);
     challenges.push(challenge);
   }
-  return { path: resolve(path), reachabilityTimeoutMs: timeout, challenges };
+  return { path: index.path, reachabilityTimeoutMs: index.reachabilityTimeoutMs, challenges };
 }

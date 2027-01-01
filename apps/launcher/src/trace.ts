@@ -79,7 +79,8 @@ export class Trace {
   constructor(readonly directory: string, secrets: readonly string[]) {
     this.#redactor = createRedactor(secrets);
     this.#events = openSync(join(directory, TRACE_FILE), 'ax', 0o600);
-    this.#blobs = openSync(join(directory, BLOB_FILE), 'ax', 0o600);
+    try { this.#blobs = openSync(join(directory, BLOB_FILE), 'ax', 0o600); }
+    catch (error) { closeSync(this.#events); throw error; }
   }
 
   get failure(): Error | undefined { return this.#failure; }
@@ -102,7 +103,10 @@ export class Trace {
     return seq;
   }
 
-  close(): void { closeSync(this.#events); closeSync(this.#blobs); }
+  close(): void {
+    try { closeSync(this.#events); }
+    finally { closeSync(this.#blobs); }
+  }
 
   #pack(value: unknown, top: boolean): unknown {
     if (typeof value === 'string') return value.length > INLINE_CHARS && !top ? this.#store(value) : value;

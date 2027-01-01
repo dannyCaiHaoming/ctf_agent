@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { offlineTask, solvingModel } from '../../fixtures/offline-task.js';
 import { calledTools, lastResult, startScriptedModel, systemText, type ChatRequest, type ScriptedReply } from '../../fixtures/scripted-model.js';
+import { launchBatch } from '../../apps/launcher/src/batch.js';
 import { RunBudget } from '../../apps/launcher/src/budget.js';
 import { JobManager, peakOverlap } from '../../apps/launcher/src/job-tools.js';
 import { launch } from '../../apps/launcher/src/launch.js';
@@ -858,15 +859,29 @@ it('多題各自的自動批次代號不撞名，回報只送給自己題目的 
   const dir = temp.tempDir('auto-two-'), challenges = join(dir, 'challenges.json');
   await writeFile(join(dir, 'numbers.txt'), '1 2 3\n');
   await writeFile(challenges, JSON.stringify({ challenges: ['first', 'second'].map(id => ({ id, statement: '加總 numbers.txt', materials: ['numbers.txt'] })) }));
-  const { result, view, state } = await offlineRun(temp, request => isBranch(request) ? report() : { text: '停止' },
-    { budget: { ...autoBudget, solverMaxBranches: 2 }, profile: { challenges } });
-  expect(result.status).toBe('completed');
-  expect(state.problems).toEqual([]);
-  expect(events(view, 'branch.auto').map(e => [e.toolCallId, e.status]).sort()).toEqual([['auto-branch-first-1', 'started'], ['auto-branch-second-1', 'started']]);
-  for (const id of ['first', 'second']) expect([...sentBranches(view, `${id}-solver`)].sort()).toEqual([`${id}-branch-1-1`, `${id}-branch-1-2`]);
-  const handoffs = view.handoffs() as Record<string, any>[];
-  expect(handoffs).toHaveLength(4);
-  for (const handoff of handoffs) expect(view.request(handoff.parentReceivedInRequest)).toMatchObject({ session: handoff.from });
+  const model = await startScriptedModel(request => isBranch(request) ? report() : { text: '停止' });
+  temp.register(() => model.close());
+  const task = await offlineTask(temp.tempDir('auto-batch-'), model.url, { budget: { ...autoBudget, solverMaxBranches: 2 }, profile: { challenges } });
+  const result = await launchBatch({ ...task, experience: 'isolated', allowHostJobs: true, concurrency: 2 });
+  expect(result).toMatchObject({ status: 'completed', code: 0 });
+  let handoffCount = 0;
+  for (const [index, id] of ['first', 'second'].entries()) {
+    const item = result.items[index]!, view = RunView.open(item.runDir!), state = JSON.parse(await readFile(join(item.runDir!, 'state/run.json'), 'utf8'));
+    expect(state.problems).toEqual([]);
+    expect(events(view, 'branch.auto').map(e => [e.toolCallId, e.status])).toEqual([[`auto-branch-${id}-1`, 'started']]);
+    expect([...sentBranches(view, `${id}-solver`)].sort()).toEqual([`${id}-branch-1-1`, `${id}-branch-1-2`]);
+    const handoffs = view.handoffs() as Record<string, any>[];
+    handoffCount += handoffs.length;
+    for (const handoff of handoffs) {
+      expect(handoff.from).toBe(`${id}-solver`);
+      expect(view.request(handoff.parentReceivedInRequest)).toMatchObject({ session: handoff.from });
+    }
+    // 每份紀錄只有自己這題的事件。
+    expect(view.events.filter(e => typeof e.challenge === 'string' && e.challenge !== id)).toEqual([]);
+    expect(view.events.filter(e => typeof e.session === 'string' && !e.session.startsWith(`${id}-`))).toEqual([]);
+    expect((events(view, 'run.start')[0]!.challenges as { id: string }[]).map(c => c.id)).toEqual([id]);
+  }
+  expect(handoffCount).toBe(4);
 });
 
 it('handoff 讀取：分支交接只認帶 branches 且確實送達的訊息；手動分支與驗證缺工具紀錄仍拋錯', () => {

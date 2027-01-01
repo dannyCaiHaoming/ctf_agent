@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { cargoConfig, CRATES_MOUNT, parseCargoLock, prefetchCrates, selectRegistryCrates } from '../../apps/launcher/src/crate-prefetch.js';
+import { describe, expect, it, vi } from 'vitest';
+import { cargoConfig, CRATES_MOUNT, findLockfiles, parseCargoLock, prefetchCrates, selectRegistryCrates } from '../../apps/launcher/src/crate-prefetch.js';
 import {
   DEFAULT_RUNTIME_ALLOWLIST,
   DEFAULT_RUNTIME_REDIRECT_ALLOWLIST,
@@ -16,15 +16,20 @@ import {
   RUNTIME_MOUNT_PREFIX,
   defaultHttpsStreamTransport,
   extractRuntimeUrls,
+  findDepsMaterials,
   isForbiddenIp,
   mavenSettingsXml,
   parsePomXml,
   prefetchDeps,
   safeOfficialDownloadToFile,
   safeOfficialFetch,
+  safeUnpackInContainer,
   verifyArchiveMagic
 } from '../../apps/launcher/src/dep-prefetch.js';
+import { CRATE_LIMITS } from '../../apps/launcher/src/crate-prefetch.js';
 import { parsePrefetchArgs } from '../../apps/launcher/src/prefetch-cli.js';
+import { sleep } from '../helpers/async-utils.js';
+import { fakeDocker } from '../helpers/fake-docker.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
 
 // Dependency prefetch (Maven, runtimes, crates) and its official-download guards (V17-P6). DNS answers and transports
@@ -820,5 +825,313 @@ describe('prefetch outcome', () => {
     const text = lock(4, pkg('app', '0.1.0') + pkg('g', '0.1.0', 'source = "git+https://example.invalid/g#abc"'));
     const r = await prefetchCrates({ ...await base(), find: async () => ({ files: [{ challenge: 'X', path: 'Cargo.lock', content: text }], skipped: 0 }) });
     expect(r).toMatchObject({ result: 'skipped', reason: 'no crates.io packages', skipped: { path: 1, git: 1 }, mounts: [] });
+  });
+});
+
+// ---------------------------------------------------------------- 唯讀預熱來源、本題累積額度與共用快取
+
+/** 檔頭合法的合成壓縮檔；內容只用來分辨彼此。 */
+const gzip = (text: string) => Buffer.concat([Buffer.from([0x1f, 0x8b, 0x08, 0x00]), Buffer.from(text)]);
+const runtimeUrl = (name: string) => `https://gds.oracle.com/download/${name}_linux-aarch64_bin.tar.gz`;
+const unpackTo = async ({ destDir }: { destDir: string }) => { await mkdir(destDir, { recursive: true }); await writeFile(join(destDir, 'ok'), ''); };
+const noDownload = async (url: string): Promise<never> => { throw new Error(`unexpected download ${url}`); };
+
+/** 相對路徑 → 內容雜湊；用來比對預熱來源有沒有被改動。 */
+function tree(root: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) walk(path); else out[path.slice(root.length + 1)] = sha256(readFileSync(path));
+    }
+  };
+  walk(root);
+  return out;
+}
+
+/** 依名稱放進預熱來源：crate 以內容雜湊命名，runtime 有 URL 索引，maven 有校驗檔。 */
+async function seedDirectory(content: { crates?: string[]; runtimes?: Record<string, Buffer>; maven?: Array<[string, string, 'sha256' | 'sha1']> }) {
+  const dir = temp.tempDir('seed-');
+  for (const text of content.crates ?? []) await writeFile(join(dir, `${sum(text)}.crate`), text);
+  for (const [url, bytes] of Object.entries(content.runtimes ?? {})) {
+    await mkdir(join(dir, 'runtime'), { recursive: true });
+    await writeFile(join(dir, 'runtime', `url-${sum(url)}.json`), JSON.stringify({ url, sha256: sha256(bytes), ext: '.tar.gz', bytes: bytes.length }));
+    await writeFile(join(dir, 'runtime', `${sha256(bytes)}.tar.gz`), bytes);
+  }
+  for (const [path, text, algo] of content.maven ?? []) {
+    await mkdir(join(dir, 'maven', path, '..'), { recursive: true });
+    await writeFile(join(dir, 'maven', path), text);
+    await writeFile(join(dir, 'maven', `${path}.${algo}`), `${algo === 'sha256' ? sha256(text) : sha1(text)}\n`);
+  }
+  return dir;
+}
+
+const LIB_POM = '<project><groupId>org.x</groupId><artifactId>lib</artifactId><version>1.0</version></project>';
+const APP_POM = '<project><artifactId>app</artifactId><version>0</version><dependencies><dependency><groupId>org.x</groupId><artifactId>lib</artifactId><version>1.0</version></dependency></dependencies></project>';
+const MAVEN_SEED: Array<[string, string, 'sha256' | 'sha1']> = [['org/x/lib/1.0/lib-1.0.pom', LIB_POM, 'sha256'], ['org/x/lib/1.0/lib-1.0.jar', 'LIB-JAR', 'sha1']];
+
+type Limits = NonNullable<Parameters<typeof prefetchDeps>[0]['limits']>;
+const limits = (over: Partial<Limits> = {}): Limits => ({ pomFiles: 16, textFiles: 64, textTotalBytes: 1 << 20, mavenArtifacts: 200, mavenTotalBytes: 1 << 29, runtimeUrls: 4, runtimeTotalBytes: 1 << 30, ...over });
+
+/** 一題的相依預取：自己的可寫快取與 stage，掃描結果是合成的。 */
+async function deps(input: { urls?: string[]; pom?: boolean; seed?: string; cacheDir?: string; limits?: Partial<Limits>; fetch?: Parameters<typeof prefetchDeps>[0]['fetch']; unpack?: Parameters<typeof prefetchDeps>[0]['unpack'] | 'container'; docker?: string; signal?: AbortSignal }) {
+  const stateDir = temp.tempDir('dep-state-'), cacheDir = input.cacheDir ?? temp.tempDir('dep-private-');
+  const record = await prefetchDeps({
+    image: 'img', materials: [{ challenge: 'c', dir: stateDir }], cacheDir, stateDir, inspectArch: linuxArm64, limits: limits(input.limits),
+    scan: async () => ({
+      poms: input.pom ? [{ challenge: 'c', path: 'pom.xml', content: APP_POM }] : [],
+      texts: input.urls ? [{ challenge: 'c', path: 'statement.md', content: input.urls.join('\n') }] : [], skipped: 0
+    }),
+    // 一律指定假指令：漏掉時會碰到本機真正的 docker。
+    docker: input.docker ?? fakeDocker(temp).bin, fetch: input.fetch ?? noDownload, ...(input.seed ? { seedCacheDir: input.seed } : {}),
+    ...(input.signal ? { signal: input.signal } : {}),
+    ...(input.unpack === 'container' ? {} : { unpack: input.unpack ?? unpackTo })
+  });
+  return { record, stateDir, cacheDir };
+}
+
+const cargoLock = (...crates: string[]) => lock(4, crates.map((text, i) => pkg(`c${i}`, '1.0.0', `source = "${IO}"\nchecksum = "${sum(text)}"`)).join(''));
+async function crates(input: { texts: string[]; seed?: string; cacheDir?: string; limits?: Partial<Record<'crates' | 'crateTotalBytes', number>>; fetch?: (url: string) => Promise<Uint8Array>; docker?: string; signal?: AbortSignal }) {
+  const stateDir = temp.tempDir('crate-state-'), cacheDir = input.cacheDir ?? temp.tempDir('crate-private-');
+  const record = await prefetchCrates({
+    image: 'img', materials: [{ challenge: 'c', dir: stateDir }], cacheDir, stateDir, docker: input.docker ?? fakeDocker(temp).bin, fetch: input.fetch ?? noDownload,
+    ...(input.signal ? { signal: input.signal } : {}),
+    limits: { lockfiles: 16, lockfileTotal: 1 << 20, crates: 100, crateTotalBytes: 1 << 29, ...input.limits },
+    find: async () => ({ files: [{ challenge: 'c', path: 'Cargo.lock', content: cargoLock(...input.texts) }], skipped: 0 }),
+    ...(input.seed ? { seedCacheDir: input.seed } : {})
+  });
+  return { record, stateDir, cacheDir };
+}
+
+describe('唯讀預熱來源', () => {
+  it('兩題用同一份 Cargo、Maven SHA-256／SHA-1 與 runtime 預熱：全部命中、各有私有副本與掛載、來源原封不動', async () => {
+    const url = runtimeUrl('rt'), seed = await seedDirectory({ crates: ['crate-one'], runtimes: { [url]: gzip('runtime') }, maven: MAVEN_SEED });
+    const before = tree(seed);
+    const [a, b] = await Promise.all([1, 2].map(() => deps({ urls: [url], pom: true, seed })));
+    for (const { record, cacheDir } of [a!, b!]) {
+      expect(record).toMatchObject({ result: 'ready', maven: { result: 'ready', downloaded: 0, cacheHits: 2 }, runtimes: { result: 'ready', items: [{ cacheHit: true }] }, errors: [] });
+      expect(existsSync(join(cacheDir, 'runtime', `${sha256(gzip('runtime'))}.tar.gz`))).toBe(true);
+      expect(await readFile(join(cacheDir, 'maven', 'org/x/lib/1.0/lib-1.0.jar'), 'utf8')).toBe('LIB-JAR');
+    }
+    expect(a!.record.mounts.map(m => m.source)).not.toEqual(b!.record.mounts.map(m => m.source));
+    const [c, d] = await Promise.all([1, 2].map(() => crates({ texts: ['crate-one'], seed })));
+    for (const { record, cacheDir } of [c!, d!]) {
+      expect(record).toMatchObject({ result: 'ready', downloaded: 0, cacheHits: 1 });
+      expect(await readFile(join(cacheDir, `${sum('crate-one')}.crate`), 'utf8')).toBe('crate-one');
+    }
+    expect(c!.record.mounts[0]!.source).not.toBe(d!.record.mounts[0]!.source);
+    expect(tree(seed)).toEqual(before);
+  });
+
+  it.each(['下載可用', '下載不可用'] as const)('毀損或不符的預熱成品不使用（%s）：只在私有位置重新取得或不掛載，來源不變', async download => {
+    const url = runtimeUrl('rt'), good = gzip('runtime');
+    const seed = await seedDirectory({ crates: ['crate-one'], runtimes: { [url]: good }, maven: MAVEN_SEED });
+    // crate 內容毀損、jar 與 sidecar 不符、runtime 索引的位元組數錯誤，另放一個偽造的解壓完成標記。
+    await writeFile(join(seed, `${sum('crate-one')}.crate`), 'corrupted');
+    await writeFile(join(seed, 'maven', 'org/x/lib/1.0/lib-1.0.jar'), 'TAMPERED');
+    await writeFile(join(seed, 'runtime', `url-${sum(url)}.json`), JSON.stringify({ url, sha256: sha256(good), ext: '.tar.gz', bytes: good.length + 1 }));
+    await mkdir(join(seed, 'runtime', 'unpacked', sha256(good)), { recursive: true });
+    await writeFile(join(seed, 'runtime', 'unpacked', sha256(good), '.ctf-ready'), '{}');
+    const before = tree(seed), requested: string[] = [];
+    const fetch = async (target: string) => {
+      requested.push(target);
+      if (download === '下載不可用') throw new Error('offline');
+      if (target === url) return good;
+      if (target.endsWith('.jar.sha256')) return Buffer.from(sha256('LIB-JAR'));
+      return Buffer.from('LIB-JAR');
+    };
+    const got = await deps({ urls: [url], pom: true, seed, fetch, unpack: 'container' });
+    const crate = await crates({ texts: ['crate-one'], seed, fetch: async () => { if (download === '下載不可用') throw new Error('offline'); return Buffer.from('crate-one'); } });
+    if (download === '下載可用') {
+      expect(got.record).toMatchObject({ result: 'ready', maven: { downloaded: 1, cacheHits: 1 }, runtimes: { items: [{ cacheHit: false, status: 'ready' }] } });
+      expect(got.record.mounts.every(m => !m.source.startsWith(seed))).toBe(true);
+      expect(crate.record).toMatchObject({ result: 'ready', downloaded: 1, cacheHits: 0 });
+    } else {
+      expect(got.record).toMatchObject({ result: 'failed', mounts: [] });
+      expect(crate.record).toMatchObject({ result: 'failed', mounts: [] });
+    }
+    expect(requested).toContain(url);
+    expect(tree(seed)).toEqual(before);
+  });
+
+  it('命中但超過單件上限、本題剩餘總額或數量份額時拒絕，不解壓、不掛載、也不改走下載', async () => {
+    const url = runtimeUrl('rt'), second = runtimeUrl('rt2');
+    const seed = await seedDirectory({ crates: ['crate-one', 'crate-two'], runtimes: { [url]: gzip('runtime'), [second]: gzip('another') }, maven: MAVEN_SEED });
+    const bytes = gzip('runtime').length + gzip('another').length, mavenBytes = Buffer.byteLength(LIB_POM) + 'LIB-JAR'.length, crateBytes = 'crate-onecrate-two'.length;
+
+    // 恰好等於上限：接受，且按實際位元組計一次。
+    expect((await deps({ urls: [url, second], seed, limits: { runtimeTotalBytes: bytes } })).record.runtimes).toMatchObject({ result: 'ready', bytes, items: [{ status: 'ready' }, { status: 'ready' }] });
+    expect((await deps({ pom: true, seed, limits: { mavenTotalBytes: mavenBytes, mavenArtifacts: 2 } })).record.maven).toMatchObject({ result: 'ready', bytes: mavenBytes });
+    expect((await crates({ texts: ['crate-one', 'crate-two'], seed, limits: { crateTotalBytes: crateBytes, crates: 2 } })).record).toMatchObject({ result: 'ready', bytes: crateBytes });
+
+    // 剩餘總額少一個位元組。
+    const runtime = await deps({ urls: [url, second], seed, limits: { runtimeTotalBytes: bytes - 1 } });
+    expect(runtime.record.runtimes.items.map(i => [i.status, i.reason ?? null])).toEqual([['ready', null], ['failed', 'runtime_total_limit']]);
+    expect(runtime.record.mounts).toHaveLength(1);
+    expect(existsSync(join(runtime.cacheDir, 'runtime', `${sha256(gzip('another'))}.tar.gz`))).toBe(false);
+    expect((await deps({ pom: true, seed, limits: { mavenTotalBytes: mavenBytes - 1 } })).record).toMatchObject({ maven: { result: 'failed', reason: 'maven_byte_limit' }, mounts: [] });
+    expect((await crates({ texts: ['crate-one', 'crate-two'], seed, limits: { crateTotalBytes: crateBytes - 1 } })).record).toMatchObject({ result: 'failed', reason: 'limit', mounts: [] });
+
+    // 數量份額。
+    expect((await deps({ urls: [url, second], seed, limits: { runtimeUrls: 1 } })).record.runtimes.items.map(i => i.url)).toEqual([url]);
+    expect((await deps({ pom: true, seed, limits: { mavenArtifacts: 1 } })).record.maven).toMatchObject({ result: 'failed', reason: 'maven_artifact_limit' });
+    expect((await crates({ texts: ['crate-one', 'crate-two'], seed, limits: { crates: 1 } })).record).toMatchObject({ result: 'failed', reason: 'limit', mounts: [] });
+
+    // 單件上限（稀疏檔案只佔檔名與長度）。
+    await truncate(join(seed, 'runtime', `${sha256(gzip('runtime'))}.tar.gz`), DEP_CAPS.runtimeFileBytes + 1);
+    await truncate(join(seed, 'maven', 'org/x/lib/1.0/lib-1.0.jar'), DEP_CAPS.mavenArtifactBytes + 1);
+    await truncate(join(seed, `${sum('crate-one')}.crate`), CRATE_LIMITS.crateBytes + 1);
+    expect((await deps({ urls: [url], seed })).record).toMatchObject({ result: 'failed', runtimes: { items: [{ reason: 'size_limit' }] }, mounts: [] });
+    expect((await deps({ pom: true, seed })).record).toMatchObject({ maven: { result: 'failed', reason: 'size_limit' }, mounts: [] });
+    expect((await crates({ texts: ['crate-one'], seed })).record).toMatchObject({ result: 'failed', reason: 'limit', mounts: [] });
+  });
+
+  it('不存在的預熱路徑當作未命中且不代為建立；與可寫快取重疊時拒絕', async () => {
+    const missing = join(temp.tempDir('no-seed-'), 'absent'), url = runtimeUrl('rt');
+    expect((await deps({ urls: [url], seed: missing, fetch: async () => gzip('runtime') })).record.result).toBe('ready');
+    expect(existsSync(missing)).toBe(false);
+    const cacheDir = temp.tempDir('dep-shared-');
+    await mkdir(join(cacheDir, 'inner'));
+    expect((await deps({ urls: [url], seed: join(cacheDir, 'inner'), cacheDir })).record).toMatchObject({ result: 'failed', reason: 'seed_overlap' });
+  });
+});
+
+describe('本題累積額度與共用快取', () => {
+  it('失敗前已接受的內容仍占本題總額，下一項超出剩餘額度時拒絕', async () => {
+    const first = runtimeUrl('a'), second = runtimeUrl('b'), body = gzip('b'.repeat(56));
+    const fetch = async (url: string, options: { accept?: (bytes: number) => void }) => {
+      if (url === second) return body;
+      options.accept?.(60);
+      throw new Error('synthetic transport failure');
+    };
+    const over = await deps({ urls: [first, second], fetch, limits: { runtimeTotalBytes: 100 } });
+    expect(over.record.runtimes.items.map(i => i.reason)).toEqual(['runtime_error', 'runtime_total_limit']);
+    expect(over.record.mounts).toEqual([]);
+    const enough = await deps({ urls: [first, second], fetch, limits: { runtimeTotalBytes: 60 + body.length } });
+    expect(enough.record.runtimes.items.map(i => i.status)).toEqual(['failed', 'ready']);
+  });
+
+  it('續傳只計新接受的位元組；伺服器忽略 Range 而整份重送時照實再計', async () => {
+    for (const [resumes, expected] of [[true, 10], [false, 16]] as const) {
+      let accepted = 0, attempt = 0;
+      const full = Buffer.from('0123456789');
+      await safeOfficialDownloadToFile(runtimeUrl('rt'), join(temp.tempDir('resume-'), 'x.part'), {
+        allowlist: new Set(DEFAULT_RUNTIME_ALLOWLIST), maxBytes: 1024, dnsLookup: publicDns, sleep: async () => {},
+        accept: bytes => { accepted += bytes; },
+        streamTransport: async ({ headers }) => {
+          // 稍等讓第一段落盤，續傳檔才有內容可接。
+          if (++attempt === 1) return { statusCode: 200, headers: { 'content-length': '10' }, stream: (async function* () { yield full.subarray(0, 6); await new Promise(resolve => setTimeout(resolve, 50)); throw new Error('reset'); })() };
+          expect(headers.range).toBe('bytes=6-');
+          return resumes
+            ? { statusCode: 206, headers: { 'content-range': 'bytes 6-9/10' }, stream: asyncBytes(full.subarray(6)) }
+            : { statusCode: 200, headers: { 'content-length': '10' }, stream: asyncBytes(full) };
+        }
+      });
+      expect(accepted).toBe(expected);
+    }
+  });
+
+  it('同行程兩個預取共用可寫快取：成品完整、沒有殘留暫存或鎖', async () => {
+    const url = runtimeUrl('rt'), cacheDir = temp.tempDir('dep-shared-'), slow = <T>(value: T) => new Promise<T>(resolve => setTimeout(() => resolve(value), 30));
+    const fetch = async (target: string) => {
+      if (target === url) return slow(gzip('runtime'));
+      const text = target.includes('.pom') ? LIB_POM : 'LIB-JAR';
+      return slow(Buffer.from(target.endsWith('.sha256') ? sha256(text) : text));
+    };
+    const runs = await Promise.all([1, 2].map(() => deps({ urls: [url], pom: true, cacheDir, fetch })));
+    for (const { record } of runs) expect(record).toMatchObject({ result: 'ready', errors: [] });
+    const crateCache = temp.tempDir('crate-shared-');
+    const both = await Promise.all([1, 2].map(() => crates({ texts: ['crate-one'], cacheDir: crateCache, fetch: async () => slow(Buffer.from('crate-one')) })));
+    for (const { record } of both) expect(record.result).toBe('ready');
+    const files = [...Object.keys(tree(cacheDir)), ...Object.keys(tree(crateCache))];
+    expect(files.filter(name => /\.(tmp|lock)$|tmp-/.test(name))).toEqual([]);
+    expect(await readFile(join(cacheDir, 'maven', 'org/x/lib/1.0/lib-1.0.jar'), 'utf8')).toBe('LIB-JAR');
+    expect(tree(cacheDir)[join('runtime', `${sha256(gzip('runtime'))}.tar.gz`)]).toBe(sha256(gzip('runtime')));
+  });
+
+  it('不同 URL 指向同一內容時，後一次發布不刪除已掛載的解壓目錄', async () => {
+    const cacheDir = temp.tempDir('dep-shared-'), fetch = async () => gzip('same-content');
+    const first = await deps({ urls: [runtimeUrl('one')], cacheDir, fetch, unpack: 'container' });
+    const mounted = first.record.mounts[0]!.source;
+    await writeFile(join(mounted, 'in-use'), 'mounted');
+    const second = await deps({ urls: [runtimeUrl('two')], cacheDir, fetch, unpack: 'container' });
+    expect(second.record.mounts[0]!.source).toBe(mounted);
+    expect(await readFile(join(mounted, 'in-use'), 'utf8')).toBe('mounted');
+  });
+});
+
+// ---------------------------------------------------------------- 取消時等容器行程退出
+
+/** 假容器收到 SIGTERM 後仍持續寫掛載目錄這麼久，才自己退出。 */
+const STUBBORN_MS = 300;
+
+/** 等假容器開始寫檔後中止；`work` 一返回就核對假行程收過 SIGTERM 且已自己退出，再交回原結果。 */
+async function abortOnceRunning<T>(docker: ReturnType<typeof fakeDocker>, controller: AbortController, work: Promise<T>): Promise<T> {
+  const settled = work.then(() => {}, () => {});
+  await vi.waitFor(() => expect(docker.runs().map(r => r.event)).toContain('start'), { timeout: 10_000 });
+  controller.abort();
+  await settled;
+  expect(docker.runs().map(r => r.event)).toEqual(['start', 'sigterm', 'exit']);
+  expect(() => process.kill(docker.runs()[0]!.pid, 0)).toThrow('ESRCH');
+  return work;
+}
+
+/** 返回之後目錄內容不得再變動。 */
+async function expectSettled(root: string) {
+  const files = tree(root);
+  await sleep(100);
+  expect(tree(root)).toEqual(files);
+}
+
+describe('取消時等容器行程退出', () => {
+  const materials = () => [{ challenge: 'c', dir: temp.tempDir('materials-') }];
+  const unpackParams = (destDir: string, docker: string, signal: AbortSignal) =>
+    ({ archivePath: join(temp.tempDir('unpack-in-'), 'a.tar.gz'), destDir, image: 'img', docker, signal });
+
+  it('解壓：中止後等容器退出才拒絕，返回後目的目錄不再變動', async () => {
+    const docker = fakeDocker(temp), controller = new AbortController(), destDir = temp.tempDir('unpack-out-');
+    docker.stubbornRuns(':/out', STUBBORN_MS);
+    await expect(abortOnceRunning(docker, controller, safeUnpackInContainer(unpackParams(destDir, docker.bin, controller.signal))))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    await expectSettled(destDir);
+  });
+
+  type Scan = (docker: string, signal: AbortSignal) => Promise<unknown>;
+  it.each<[string, Scan]>([
+    ['相依掃描', (docker, signal) => findDepsMaterials('img', materials(), docker, undefined, signal)],
+    ['lockfile 掃描', (docker, signal) => findLockfiles('img', materials(), docker, undefined, signal)]
+  ])('%s：中止後等容器退出才拒絕', async (_name, scan) => {
+    const docker = fakeDocker(temp), controller = new AbortController();
+    docker.stubbornRuns(':/m/0:ro', STUBBORN_MS);
+    await expect(abortOnceRunning(docker, controller, scan(docker.bin, controller.signal))).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('訊號已中止時不啟動任何容器，也不建立目的目錄', async () => {
+    const docker = fakeDocker(temp), signal = AbortSignal.abort(), destDir = join(temp.tempDir('unpack-out-'), 'out');
+    for (const work of [
+      () => safeUnpackInContainer(unpackParams(destDir, docker.bin, signal)),
+      () => findDepsMaterials('img', materials(), docker.bin, undefined, signal),
+      () => findLockfiles('img', materials(), docker.bin, undefined, signal)
+    ]) await expect(work()).rejects.toMatchObject({ name: 'AbortError' });
+    expect(docker.calls()).toEqual([]);
+    expect(existsSync(destDir)).toBe(false);
+  });
+
+  it('runtime 解壓中取消：返回時容器已退出，不留掛載與暫存解壓目錄', async () => {
+    const url = runtimeUrl('rt'), seed = await seedDirectory({ runtimes: { [url]: gzip('runtime') } });
+    const docker = fakeDocker(temp), controller = new AbortController(), cacheDir = temp.tempDir('dep-private-');
+    docker.stubbornRuns(':/out', STUBBORN_MS);
+    const { record } = await abortOnceRunning(docker, controller, deps({ urls: [url], seed, cacheDir, docker: docker.bin, signal: controller.signal, unpack: 'container' }));
+    expect(record).toMatchObject({ result: 'failed', mounts: [], runtimes: { items: [{ status: 'failed', reason: 'cancelled' }] } });
+    expect(readdirSync(join(cacheDir, 'runtime', 'unpacked'))).toEqual([]);
+    await expectSettled(cacheDir);
+  });
+
+  it('crate 解包中取消：容器忽略 SIGTERM 後正常結束，仍回報取消且不留掛載與成品目錄', async () => {
+    const docker = fakeDocker(temp), controller = new AbortController();
+    docker.stubbornRuns(':/vendor', STUBBORN_MS);
+    const { record, stateDir } = await abortOnceRunning(docker, controller, crates({ texts: ['crate-one'], docker: docker.bin, signal: controller.signal, fetch: async () => Buffer.from('crate-one') }));
+    expect(record).toMatchObject({ result: 'failed', reason: 'cancelled', mounts: [] });
+    expect(existsSync(join(stateDir, 'crates'))).toBe(false);
   });
 });

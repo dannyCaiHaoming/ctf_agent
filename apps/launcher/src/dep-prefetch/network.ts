@@ -182,9 +182,15 @@ export async function defaultHttpsStreamTransport(params: {
   idleTimeoutMs: number;
   proxyUrl?: string;
   requestImpl?: StreamRequestFn;
+  signal?: AbortSignal;
 }): Promise<SafeStreamResponse> {
-  const host = params.url.hostname;
+  const host = params.url.hostname, { signal } = params;
+  if (signal?.aborted) throw new DepPrefetchFailed('cancelled');
   const tunnelSocket = params.proxyUrl ? await openProxyTlsSocket(params.proxyUrl, host, Math.min(params.idleTimeoutMs, params.timeoutMs)) : undefined;
+  if (signal?.aborted) {
+    tunnelSocket?.destroy();
+    throw new DepPrefetchFailed('cancelled');
+  }
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -193,9 +199,11 @@ export async function defaultHttpsStreamTransport(params: {
     let totalTimer: NodeJS.Timeout | undefined;
     let idleTimer: NodeJS.Timeout | undefined;
 
+    const onAbort = () => fail(new DepPrefetchFailed('cancelled'));
     const clearTimers = () => {
       if (totalTimer) { clearTimeout(totalTimer); totalTimer = undefined; }
       if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
+      signal?.removeEventListener('abort', onAbort);
     };
 
     const fail = (err: Error) => {
@@ -272,6 +280,7 @@ export async function defaultHttpsStreamTransport(params: {
     });
 
     totalTimer = setTimeout(() => fail(new DepPrefetchFailed('timeout')), params.timeoutMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
     resetIdle();
     req.on('error', err => fail(err instanceof DepPrefetchFailed ? err : new DepPrefetchFailed(`network:${err.message}`)));
     req.end();
@@ -285,13 +294,16 @@ async function defaultHttpsTransport(params: {
   idleTimeoutMs?: number;
   proxyUrl?: string;
   maxBytes: number;
+  accept?: (bytes: number) => void;
+  signal?: AbortSignal;
 }): Promise<TransportResponse> {
   const res = await defaultHttpsStreamTransport({
     url: params.url,
     pinned: params.pinned,
     timeoutMs: params.timeoutMs,
     idleTimeoutMs: params.idleTimeoutMs ?? DEP_CAPS.idleTimeoutMs,
-    proxyUrl: params.proxyUrl
+    proxyUrl: params.proxyUrl,
+    signal: params.signal
   });
   const clHeader = res.headers['content-length'];
   const clValue = typeof clHeader === 'string' ? Number(clHeader) : Number.NaN;
@@ -314,6 +326,7 @@ async function defaultHttpsTransport(params: {
         res.destroy?.();
         throw new DepPrefetchFailed('size_limit');
       }
+      params.accept?.(chunk.length);
       chunks.push(chunk);
     }
   } catch (err) {
@@ -385,11 +398,14 @@ export async function safeOfficialFetch(urlString: string, options: SafeFetchOpt
   for (let hop = 0; ; hop++) {
     const host = current.hostname.toLowerCase();
     const pinned = await resolvePinnedHop(host, options, lookup);
+    if (options.signal?.aborted) throw new DepPrefetchFailed('cancelled');
     const res = await transport({
       url: current,
       pinned: pinned ?? { address: host, family: 4 },
       timeoutMs,
-      maxBytes: options.maxBytes
+      maxBytes: options.maxBytes,
+      ...(options.accept ? { accept: options.accept } : {}),
+      ...(options.signal ? { signal: options.signal } : {})
     });
 
     if (res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 303 || res.statusCode === 307 || res.statusCode === 308) {

@@ -283,7 +283,7 @@ T3 工程開發日常遇一般不確定由設計者先直接查證，不例行�
 
 | 路徑 | 級別 |
 | --- | --- |
-| `apps/launcher/src/` 下的 `launch.ts`、`callback/`、`callback-tools.ts`、`http-tools.ts`、`job-tools.ts`，以及接替舊控制層與 Pi 接口的 `prepare.ts`、`agent.ts`、`solve.ts`、`tools.ts`、`budget.ts`、`model-stream.ts`、`candidate.ts`、`pi-config.ts`、`local-env.ts`、`profile.ts` | 敏感 B |
+| `apps/launcher/src/` 下的 `launch.ts`、`run.ts`、`batch.ts`、`allocation.ts`、`callback/`、`callback-tools.ts`、`http-tools.ts`、`job-tools.ts`，以及接替舊控制層與 Pi 接口的 `prepare.ts`、`agent.ts`、`solve.ts`、`tools.ts`、`budget.ts`、`model-stream.ts`、`candidate.ts`、`pi-config.ts`、`local-env.ts`、`profile.ts` | 敏感 B |
 | `apps/` 其餘 | B |
 | `docker/`、`.github/`、`.claude/`、`AGENTS.md`、`CLAUDE.md`、`docs/gates/` | 敏感 B |
 | `package.json`、`package-lock.json`、`tsconfig.json`、`tsconfig.build.json`、`vitest.config.ts`、`.nvmrc`、`.gitignore`、`.env.example` | 敏感 B |

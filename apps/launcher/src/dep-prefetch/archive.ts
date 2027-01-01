@@ -5,10 +5,37 @@ import { execFile } from 'node:child_process';
 import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { promisify } from 'node:util';
-import { DEP_CAPS, type DepPrefetchOptions, type FoundMaterialFile } from './types.js';
+import { DEP_CAPS, type DepLimits, type DepPrefetchOptions, type FoundMaterialFile } from './types.js';
 
-const SCAN_TEXT_LIMIT = { files: 64, bytes: 256 << 10, totalBytes: 4 << 20 } as const;
+export const SCAN_TEXT_LIMIT = { files: 64, bytes: 256 << 10, totalBytes: 4 << 20 } as const;
 const EXEC = promisify(execFile);
+
+/**
+ * 跑一個子行程到它退出，回傳 stdout。中止時送 SIGTERM，仍要等到 `close` 才拒絕：容器的 PID 1 可能忽略訊號、
+ * 繼續寫掛載目錄，提早返回會讓清目錄與下一題的預取和它重疊。
+ */
+export async function execUntilClosed(
+  file: string, args: readonly string[], options: { maxBuffer: number; input?: string; signal?: AbortSignal | undefined }
+): Promise<string> {
+  const { maxBuffer, input, signal } = options;
+  signal?.throwIfAborted();
+  // signal 不能交給 execFile：它一中止就回呼，不等子行程退出。
+  const running = EXEC(file, args, { maxBuffer, encoding: 'utf8' }), { child } = running;
+  const closed = new Promise(resolve => child.once('close', resolve));
+  const stop = () => child.kill('SIGTERM');
+  signal?.addEventListener('abort', stop, { once: true });
+  if (input !== undefined) {
+    // 子行程沒讀完就結束時 stdin 會報錯；結果以退出狀態為準。
+    child.stdin!.on('error', () => {});
+    child.stdin!.end(input);
+  }
+  const [result] = await Promise.allSettled([running, closed]);
+  signal?.removeEventListener('abort', stop);
+  // 中止後即使子行程正常結束，也照取消回報。
+  signal?.throwIfAborted();
+  if (result.status === 'rejected') throw result.reason;
+  return result.value.stdout;
+}
 
 // Scans read-only material mounts (direct files and zip/tar archives) for pom.xml and runtime-bearing text files.
 const SCAN_SCRIPT = String.raw`
@@ -247,32 +274,33 @@ for root, dirs, fns in os.walk(out_dir, followlinks=False):
 export async function findDepsMaterials(
   image: string,
   materials: DepPrefetchOptions['materials'],
-  docker = 'docker'
+  docker = 'docker',
+  limits: Pick<DepLimits, 'pomFiles' | 'textFiles' | 'textTotalBytes'> = { pomFiles: DEP_CAPS.pomFiles, textFiles: SCAN_TEXT_LIMIT.files, textTotalBytes: SCAN_TEXT_LIMIT.totalBytes },
+  signal?: AbortSignal
 ): Promise<{ poms: FoundMaterialFile[]; texts: FoundMaterialFile[]; skipped: number }> {
   if (!materials.length) return { poms: [], texts: [], skipped: 0 };
   const mounts = materials.flatMap((m, i) => ['-v', `${m.dir}:/m/${i}:ro`]);
-  const { stdout } = await EXEC(docker, [
+  const stdout = await execUntilClosed(docker, [
     'run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
     ...mounts, image, 'python3', '-I', '-c', SCAN_SCRIPT,
-    String(DEP_CAPS.pomFiles), String(DEP_CAPS.pomBytes),
-    String(SCAN_TEXT_LIMIT.files), String(SCAN_TEXT_LIMIT.bytes), String(SCAN_TEXT_LIMIT.totalBytes),
+    String(limits.pomFiles), String(DEP_CAPS.pomBytes),
+    String(limits.textFiles), String(SCAN_TEXT_LIMIT.bytes), String(limits.textTotalBytes),
     ...materials.map((_, i) => `/m/${i}`)
-  ], { maxBuffer: 32 << 20 });
+  ], { maxBuffer: 32 << 20, signal });
   const parsed = JSON.parse(stdout) as {
     poms: Array<{ root: string; path: string; content: string }>;
     texts: Array<{ root: string; path: string; content: string }>;
     skipped: number;
   };
-  const decode = (item: { root: string; path: string; content: string }): FoundMaterialFile => ({
-    challenge: materials[Number(item.root.slice(3))]!.challenge,
-    path: item.path,
-    content: Buffer.from(item.content, 'base64').toString('utf8')
-  });
+  const decode = (item: { root: string; path: string; content: string }): FoundMaterialFile => {
+    const content = Buffer.from(item.content, 'base64');
+    return { challenge: materials[Number(item.root.slice(3))]!.challenge, path: item.path, content: content.toString('utf8'), bytes: content.length };
+  };
   return { poms: parsed.poms.map(decode), texts: parsed.texts.map(decode), skipped: parsed.skipped };
 }
 
-export async function defaultInspectArch(image: string, docker = 'docker'): Promise<{ os: string; arch: string }> {
-  const { stdout } = await EXEC(docker, ['image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', image], { encoding: 'utf8' });
+export async function defaultInspectArch(image: string, docker = 'docker', signal?: AbortSignal): Promise<{ os: string; arch: string }> {
+  const stdout = await execUntilClosed(docker, ['image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', image], { maxBuffer: 1 << 20, signal });
   const [os = 'linux', arch = 'amd64'] = stdout.trim().toLowerCase().split('/');
   return { os, arch };
 }
@@ -282,7 +310,9 @@ export async function safeUnpackInContainer(params: {
   destDir: string;
   image: string;
   docker: string;
+  signal?: AbortSignal;
 }): Promise<void> {
+  params.signal?.throwIfAborted();
   await mkdir(params.destDir, { recursive: true });
   const archiveDir = dirname(params.archivePath);
   const archiveName = params.archivePath.slice(archiveDir.length + 1);
@@ -296,5 +326,5 @@ export async function safeUnpackInContainer(params: {
     params.image, 'python3', '-I', '-c', SAFE_UNPACK_SCRIPT,
     `/archive/${archiveName}`, '/out', String(DEP_CAPS.unpackFiles), String(DEP_CAPS.unpackBytes)
   ];
-  await EXEC(params.docker, args, { maxBuffer: 4 << 20 });
+  await execUntilClosed(params.docker, args, { maxBuffer: 4 << 20, signal: params.signal });
 }

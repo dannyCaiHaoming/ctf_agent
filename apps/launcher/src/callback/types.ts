@@ -168,12 +168,36 @@ export interface CallbackPollResult extends CallbackChannelStat {
   unreadEvents?: number;
 }
 
+/** 本題整個 run 的 callback 上限（active、累積建立數、本機 listener 合計接受的連線）。批次按題數均分，單題省略即用全部上限。 */
+export interface CallbackRunLimits {
+  readonly active: number;
+  readonly created: number;
+  readonly connections: number;
+}
+
+/** `not_created` 只用於 backend 能證明沒有建立通道的情況；其他失敗都當作可能已建立。 */
+export type CallbackCreateDisposition = 'not_created' | 'unknown';
+
+export class CallbackCreateFailure extends CallbackRefused {
+  constructor(code: string, readonly disposition: CallbackCreateDisposition) { super(code); }
+}
+
+export interface CallbackCloseResult {
+  cleanupUnknown: boolean;
+  channelStats?: Record<string, CallbackChannelStat>;
+  /** 部分確認時列出確定已關閉的 backend token；只在 backend 與 manager 之間使用。 */
+  confirmedClosedTokens?: readonly string[];
+}
+
 export interface CallbackBackend {
   createChannel(input: { run: string; challengeId: string; sessionID: string; protocol: 'http' | 'tcp'; label?: string; responses?: Buffer[]; tcpFraming?: TcpFraming; httpResponse?: HttpStaticResponse; httpRoutes?: HttpStaticRoute[] }): Promise<{ token: string; url?: string; host: string; port: number }>;
   pollChannel(input: { token: string; cursor: number; limit: number; waitMs: number; signal: AbortSignal }): Promise<CallbackPollResult>;
+  /** Resolves only once the channel is confirmed closed. */
   closeChannel(token: string): Promise<CallbackChannelStat>;
   /** `channelStats` is keyed by backend token and taken once every channel is marked closed, so requests cut off by the close are counted. */
-  closeAll(): Promise<{ cleanupUnknown: boolean; channelStats?: Record<string, CallbackChannelStat> }>;
+  closeAll(): Promise<CallbackCloseResult>;
+  /** Configured fixed ports whose listeners are not yet confirmed closed; only backends that open listeners implement it. */
+  heldFixedPorts?(): { http: boolean; tcp: boolean };
   /**
    * Optional synchronous counter peek for backends that know their counters without I/O (the local listener).
    * Must perform no I/O and no network request; backends that do not implement it (remote OAST) are never asked.
@@ -200,6 +224,8 @@ export interface CallbackSnapshot {
   /** Static TCP responses enabled for this run (profile opt-in, local listener). */
   allowRespond: boolean;
   cleanupUnknown: boolean;
+  /** Creations whose outcome is unknown; each still holds its quota. Present only when non-zero. */
+  unknownCreations?: number;
   channels: Array<{
     channel: string;
     challengeId: string;

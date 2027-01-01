@@ -1,35 +1,64 @@
 /**
- * run 開始前的準備：資料位置、部署護欄、材料固定、產品提示、工具映像與依賴預取。
- * 全部成功才開始計時；任何一項不符就拒絕啟動，原因寫入 evidence/run-prep-rejection.json。
+ * run 開始前的準備：資料位置、部署護欄、唯讀共用資產、排他目錄、單題材料固定、依賴預取與工具摘要。
+ * 全部成功才開始計時；任何一項不符就拒絕啟動，原因寫入該 run 的 evidence/run-prep-rejection.json。
+ * 單題入口與批次共用同一套步驟：共用的只有唯讀資產，目錄、工作區、可寫快取與掛載都各題一份。
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { PrefetchRunLimits } from './allocation.js';
 import { Blocked } from './blocked.js';
+import { loadChallengeIndex, parseChallengeEntry, validateChallengeFiles, type ChallengeEntry, type ChallengeIndex } from './challenges.js';
 import { prefetchCrates, type Mount } from './crate-prefetch.js';
 import { prefetchDeps } from './dep-prefetch.js';
 import { git, inside, nearest, resolveReal } from './files.js';
 import { DEPS_MOUNT } from './job-tools.js';
 import type { LaunchOptions } from './launch.js';
 import { loadPiConfig, type LoadedPiConfig } from './pi-config.js';
-import { effectiveDeployment, type DeploymentSettings, type ReleaseProfile } from './profile.js';
+import { effectiveDeployment, loadReleaseProfile, type DeploymentSettings, type ReleaseProfile } from './profile.js';
 import { prepareRun, type PreparedChallenge } from './run-prep.js';
 import { validateSkillRouteRules } from './skill-routing.js';
 import { listSkills, parseFrontmatter, skillIndex } from './skills.js';
 import { formatToolSummary, inspectToolImage } from './tool-image.js';
+import { createRedactor } from './trace.js';
 
 export interface PreparedRun {
   runId: string; runDir: string; engineDir: string; evidenceDir: string; stateDir: string;
-  /** 跨 run 經驗檔。 */
+  /** 單題入口可為跨 run 經驗檔；批次固定在本 run 內。 */
   experiencePath: string;
-  secrets: string[]; callbackToken?: string; pi: LoadedPiConfig; deployment: DeploymentSettings; challenges: PreparedChallenge[];
+  secrets: string[]; callbackToken?: string; pi: LoadedPiConfig; deployment: DeploymentSettings; challenge: PreparedChallenge;
   /** `branch` 只在啟用分支時載入。 */
   prompts: { solver: string; branch?: string; verifier: string }; skillRoot: string;
   toolImage?: { image: string; id: string; summary?: string; mounts: Mount[]; env?: Record<string, string> };
   revision: { commit: string; dirty: boolean };
+}
+
+/** 一次啟動只載入一次、各題唯讀取用的資產。 */
+export interface SharedReadOnlyAssets {
+  readonly productDir: string;
+  readonly runsRoot: string;
+  readonly pi: LoadedPiConfig;
+  readonly secrets: readonly string[];
+  readonly callbackToken?: string;
+  readonly deployment: Readonly<DeploymentSettings>;
+  readonly prompts: Readonly<{ solver: string; verifier: string; branch?: string }>;
+  readonly skillRoot: string;
+  readonly revision: Readonly<{ commit: string; dirty: boolean }>;
+  readonly image?: Readonly<Awaited<ReturnType<typeof inspectToolImage>>>;
+}
+
+export interface RunDirectories { runDir: string; engineDir: string; workspaceDir: string; stateDir: string; evidenceDir: string }
+
+export class RunDirectoryConflict extends Blocked {
+  constructor() { super('run directory already exists'); }
+}
+
+/** 準備期間收到取消：不是設定拒絕，不寫拒絕證據。 */
+export class PreparationCancelled extends Error {
+  constructor(readonly runDir: string) { super('preparation cancelled'); }
 }
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -44,7 +73,7 @@ async function outsideRepositories(path: string, productDir: string, what: strin
 }
 
 /** 部署範圍不明確或缺少隔離時一律不啟動。 */
-function assertDeployment(profile: ReleaseProfile, deployment: DeploymentSettings, options: LaunchOptions): void {
+export function assertDeployment(profile: ReleaseProfile, deployment: DeploymentSettings, options: Pick<LaunchOptions, 'toolImage' | 'allowHostJobs'>): void {
   const { budget } = profile, explicit = profile.deployment?.mode, { callback } = deployment;
   if (budget.allowCallbackHttpStatic && (explicit !== 'local-docker' || callback?.policy !== 'allowed' || callback.backend !== 'local-listener')) {
     throw new Blocked('budget.allowCallbackHttpStatic requires an explicit deployment.mode local-docker with an allowed local-listener callback');
@@ -56,18 +85,56 @@ function assertDeployment(profile: ReleaseProfile, deployment: DeploymentSetting
   if (!options.toolImage && options.allowHostJobs !== true) throw new Blocked('job isolation requires a tool image (--tool-image); pass --allow-host-jobs to run jobs on the host explicitly');
 }
 
+/** 只有遠端 callback 需要憑證；值只從環境變數取得。 */
+function readCallbackToken(deployment: DeploymentSettings): string | undefined {
+  const tokenEnv = deployment.callback?.policy === 'allowed' && deployment.callback.backend === 'remote-http-oast' ? deployment.callback.tokenEnv : undefined;
+  if (!tokenEnv) return undefined;
+  const token = process.env[tokenEnv];
+  if (!token) throw new Blocked(`missing callback token environment variable: ${tokenEnv}`);
+  return token;
+}
+
+/** 代表「設定指到的路徑不能用」的系統錯誤碼；其他錯誤碼是執行期 I/O 問題。 */
+const PATH_ERRORS: ReadonlySet<string> = new Set(['EACCES', 'EPERM', 'EISDIR', 'ENOTDIR', 'ELOOP', 'ENAMETOOLONG']);
+
+/**
+ * 設定檔與產品資產的載入失敗轉成設定拒絕，原因只取不含值與路徑的部分；不屬於設定問題的原樣交回，CLI 只給固定分類。
+ */
+function refusal(error: unknown, what: string): unknown {
+  // JSON 語法錯誤的原訊息帶檔案片段，不回顯。
+  if (error instanceof SyntaxError) return new Blocked(`${what} is not valid JSON`);
+  if (!(error instanceof Error)) return error;
+  // 系統錯誤的原訊息帶絕對路徑，只取錯誤碼。
+  const { code } = error as NodeJS.ErrnoException;
+  if (code === 'ENOENT') return new Blocked(`${what} does not exist`);
+  if (code !== undefined) return PATH_ERRORS.has(code) ? new Blocked(`${what} cannot be read: ${code}`) : error;
+  // 本倉載入器的驗證一律丟普通 Error（欄位路徑、`blocked_external_input`）；子類別是 `Blocked` 或程式錯誤。
+  return error.constructor === Error ? new Blocked(error.message) : error;
+}
+
+const refuse = (what: string) => (error: unknown): never => { throw refusal(error, what); };
+
+export function loadProfile(path = join(repoRoot, 'config', 'release-profile.example.json')): Promise<ReleaseProfile> {
+  return loadReleaseProfile(path).catch(refuse('release profile'));
+}
+
+export function loadProfileChallenges(profile: ReleaseProfile): Promise<ChallengeIndex> {
+  if (!profile.challenges) return Promise.reject(new Blocked('release profile has no challenges field'));
+  return loadChallengeIndex(profile.challenges);
+}
+
 async function loadPrompts(productDir: string, secrets: readonly string[], branches: boolean) {
   const read = async (file: string) => {
     const text = await readFile(join(productDir, file), 'utf8').catch(() => { throw new Blocked(`product asset missing: ${file}`); });
     if (secrets.some(s => text.includes(s))) throw new Blocked(`control credential found in product asset ${file}`);
     return text;
   };
-  const skillRoot = join(productDir, 'skills'), skills = await listSkills(skillRoot);
+  const skillRoot = join(productDir, 'skills'), skills = await listSkills(skillRoot).catch(refuse('product skill file'));
   for (const skill of skills) for (const file of ['SKILL.md', ...skill.references]) {
     const text = await read(join('skills', skill.name, file));
     skill.fileBytes = { ...skill.fileBytes, [file]: Buffer.byteLength(text) };
   }
-  validateSkillRouteRules(skills);
+  try { validateSkillRouteRules(skills); } catch (error) { refuse('product skill file')(error); }
   const shared = await read('AGENTS.md'), role = async (name: string) => { const text = await read(`agents/${name}.md`); return parseFrontmatter(text)?.body ?? text; };
   const skillSection = `# 可用 Skill\n\n以 \`skill\` 工具讀取。\n\n${skillIndex(skills)}`;
   const assemble = (...parts: string[]) => parts.map(s => s.trim()).join('\n\n');
@@ -80,58 +147,203 @@ async function loadPrompts(productDir: string, secrets: readonly string[], branc
   };
 }
 
-async function prepareToolImage(options: LaunchOptions, challenges: PreparedChallenge[], stateDir: string, evidenceDir: string): Promise<PreparedRun['toolImage']> {
-  if (!options.toolImage) return undefined;
-  const image = await inspectToolImage(options.toolImage), evidence = (name: string, value: unknown) => writeFile(join(evidenceDir, name), JSON.stringify(value, null, 2), { flag: 'wx' });
+interface Location { productDir: string; pi: LoadedPiConfig; runsRoot: string }
+
+async function locate(options: Pick<LaunchOptions, 'product' | 'runsRoot'>, profile: ReleaseProfile): Promise<Location> {
+  const productDir = await realpath(resolve(options.product ?? join(repoRoot, 'product'))).catch(refuse('product directory'));
+  const pi = await loadPiConfig(profile.pi.configPath).catch(refuse('external Pi config'));
+  const runsRoot = await outsideRepositories(options.runsRoot ?? join(homedir(), '.ctf-agent', 'runs'), productDir, 'run data root');
+  return { productDir, pi, runsRoot };
+}
+
+async function completeAssets(options: Pick<LaunchOptions, 'toolImage'>, profile: ReleaseProfile, location: Location, deployment: DeploymentSettings, callbackToken: string | undefined): Promise<SharedReadOnlyAssets> {
+  const secrets = [...location.pi.secrets, ...(callbackToken ? [callbackToken] : [])];
+  const { skillRoot, ...prompts } = await loadPrompts(location.productDir, secrets, profile.budget.solverMaxBranches > 0);
+  const image = options.toolImage ? await inspectToolImage(options.toolImage) : undefined;
+  return {
+    ...location, secrets, ...(callbackToken ? { callbackToken } : {}), deployment, prompts, skillRoot,
+    revision: { commit: git(repoRoot, 'rev-parse', 'HEAD') ?? 'unavailable', dirty: (git(repoRoot, 'status', '--porcelain') ?? '?') !== '' },
+    ...(image ? { image } : {})
+  };
+}
+
+/** 批次在建立任何目錄之前載入一次；任何一項失敗都是整批的設定拒絕。 */
+export async function loadSharedAssets(options: Pick<LaunchOptions, 'product' | 'runsRoot' | 'toolImage'>, profile: ReleaseProfile, deployment: DeploymentSettings): Promise<SharedReadOnlyAssets> {
+  const location = await locate(options, profile);
+  return completeAssets(options, profile, location, deployment, readCallbackToken(deployment));
+}
+
+/** `batches` 保留給批次父目錄。 */
+function assertRunId(runId: string): void {
+  if (!/^[\w.-]+$/.test(runId) || runId.startsWith('.') || runId === 'batches') throw new Blocked('invalid run id');
+}
+
+const isExisting = (error: unknown) => (error as NodeJS.ErrnoException).code === 'EEXIST';
+
+/** run 葉目錄必須由本次建立：已存在（即使是空的）就拒絕，不接管、不清空。 */
+export async function createRunDirectory(parent: string, runId: string): Promise<RunDirectories> {
+  const runDir = join(parent, runId);
+  try { await mkdir(runDir, { mode: 0o700 }); }
+  catch (error) { throw isExisting(error) ? new RunDirectoryConflict() : error; }
+  const at = (name: string) => join(runDir, name);
+  for (const name of ['engine', 'workspace', 'state', 'evidence']) await mkdir(at(name), { mode: 0o700 });
+  return { runDir, engineDir: at('engine'), workspaceDir: at('workspace'), stateDir: at('state'), evidenceDir: at('evidence') };
+}
+
+/** 建立 `<runsRoot>/batches/<batchId>/runs`。`batches` 必須是根目錄下的真實目錄，批次葉目錄由本次建立。 */
+export async function createBatchDirectory(runsRoot: string, batchId: string): Promise<{ batchDir: string; runsDir: string }> {
+  await mkdir(runsRoot, { recursive: true });
+  const batches = join(await realpath(runsRoot), 'batches');
+  const unsafe = () => new Blocked('batches directory must be a real directory under the run data root');
+  try { await mkdir(batches, { recursive: true, mode: 0o700 }); }
+  catch (error) { throw isExisting(error) || (error as NodeJS.ErrnoException).code === 'ENOTDIR' ? unsafe() : error; }
+  if (!(await lstat(batches)).isDirectory() || await realpath(batches) !== batches) throw unsafe();
+  const batchDir = join(batches, batchId);
+  try { await mkdir(batchDir, { mode: 0o700 }); }
+  catch (error) { throw isExisting(error) ? new Blocked('batch directory already exists') : error; }
+  const runsDir = join(batchDir, 'runs');
+  await mkdir(runsDir, { mode: 0o700 });
+  return { batchDir, runsDir };
+}
+
+interface PinInput { list: ChallengeIndex; entry: ChallengeEntry; directories: RunDirectories; secrets: readonly string[]; signal?: AbortSignal }
+
+/** 只解析、檢查並固定這一題；清單裡其他題目的內容不在此讀取。 */
+async function pinChallenge({ list, entry, directories, secrets, signal }: PinInput): Promise<PreparedChallenge> {
+  const challenge = parseChallengeEntry(entry, dirname(list.path));
+  await validateChallengeFiles(challenge);
+  return prepareRun({
+    challenge, challengeListPath: list.path, reachabilityTimeoutMs: list.reachabilityTimeoutMs,
+    workspace: directories.workspaceDir, evidence: directories.evidenceDir, secrets, ...(signal ? { signal } : {})
+  });
+}
+
+/** 拒絕原因寫入該 run 的證據後拋出。證據寫不出去時拋出寫入錯誤，不偽裝成配置拒絕。 */
+async function rejectPreparation(evidenceDir: string, secrets: readonly string[], cause: unknown): Promise<never> {
+  const redactor = createRedactor(secrets), reason = redactor.text(cause instanceof Error ? cause.message : String(cause));
+  await writeFile(join(evidenceDir, 'run-prep-rejection.json'), JSON.stringify({ reason, at: new Date().toISOString() }, null, 2), { flag: 'wx', mode: 0o600 });
+  throw cause instanceof Blocked ? new Blocked(reason.replace(/^blocked_configuration: /, '')) : cause;
+}
+
+interface ToolImageInput {
+  image: NonNullable<SharedReadOnlyAssets['image']>;
+  challenge: PreparedChallenge;
+  secrets: readonly string[];
+  directories: RunDirectories;
+  /** `crates`／`deps` 是本次可寫快取；`*Seed` 是只讀的預熱來源。 */
+  cache: { crates: string; deps: string; crateSeed?: string; depSeed?: string };
+  options: Pick<LaunchOptions, 'allowFakeIpProxy' | 'depProxy' | 'depTimeoutMs'>;
+  limits?: PrefetchRunLimits;
+  signal?: AbortSignal;
+}
+
+async function prepareToolImage({ image, challenge, secrets, directories, cache, options, limits, signal }: ToolImageInput): Promise<PreparedRun['toolImage']> {
+  const redactor = createRedactor(secrets);
+  const evidence = (name: string, value: unknown) => writeFile(join(directories.evidenceDir, name), JSON.stringify(redactor.value(value).value, null, 2), { flag: 'wx', mode: 0o600 });
   await evidence('tool-image.json', image);
-  const materials = challenges.map(c => ({ challenge: c.id, dir: c.materialsDir })), cache = (name: string) => join(homedir(), '.ctf-agent', name);
-  const crates = await prefetchCrates({ image: image.id, materials, cacheDir: options.crateCache ?? cache('crate-cache'), stateDir });
-  const deps = await prefetchDeps({ image: image.id, materials, cacheDir: options.depCache ?? cache('dep-cache'), stateDir,
-    ...(options.allowFakeIpProxy ? { allowFakeIpProxy: true } : {}), ...(options.depProxy ? { proxyUrl: options.depProxy } : {}), ...(options.depTimeoutMs !== undefined ? { runtimeTimeoutMs: options.depTimeoutMs } : {}) });
+  const materials = [{ challenge: challenge.id, dir: challenge.materialsDir }];
+  const common = { image: image.id, materials, stateDir: directories.stateDir, ...(limits ? { limits } : {}), ...(signal ? { signal } : {}) };
+  const crates = await prefetchCrates({ ...common, cacheDir: cache.crates, ...(cache.crateSeed ? { seedCacheDir: cache.crateSeed } : {}) });
+  const deps = await prefetchDeps({
+    ...common, cacheDir: cache.deps, ...(cache.depSeed ? { seedCacheDir: cache.depSeed } : {}),
+    ...(options.allowFakeIpProxy ? { allowFakeIpProxy: true } : {}), ...(options.depProxy ? { proxyUrl: options.depProxy } : {}), ...(options.depTimeoutMs !== undefined ? { runtimeTimeoutMs: options.depTimeoutMs } : {})
+  });
   const mounts = [...crates.mounts, ...deps.mounts];
   await evidence('prefetch.json', { crates, maven: deps.maven, runtimes: deps.runtimes, errors: deps.errors, durationMs: deps.durationMs, mounts, allowFakeIpProxy: options.allowFakeIpProxy === true, depProxyConfigured: !!options.depProxy });
   const summary = formatToolSummary(image.inventory, mounts);
   return { image: image.image, id: image.id, mounts, ...(summary ? { summary } : {}), ...(deps.mounts.some(m => m.target === DEPS_MOUNT || m.target.startsWith(`${DEPS_MOUNT}/`)) ? { env: { CTF_DEPS: DEPS_MOUNT } } : {}) };
 }
 
+function assemble(shared: SharedReadOnlyAssets, run: Pick<PreparedRun, 'runId' | 'experiencePath' | 'challenge' | 'toolImage'>, directories: RunDirectories): PreparedRun {
+  const { runDir, engineDir, evidenceDir, stateDir } = directories;
+  return {
+    runId: run.runId, runDir, engineDir, evidenceDir, stateDir, experiencePath: run.experiencePath,
+    secrets: [...shared.secrets], ...(shared.callbackToken ? { callbackToken: shared.callbackToken } : {}),
+    // 子 Run 或 SDK 可能改寫巢狀設定，每題各持一份。
+    pi: structuredClone(shared.pi), deployment: structuredClone(shared.deployment), challenge: run.challenge,
+    prompts: { ...shared.prompts }, skillRoot: shared.skillRoot, ...(run.toolImage ? { toolImage: run.toolImage } : {}), revision: { ...shared.revision }
+  };
+}
+
+function selectEntry(list: ChallengeIndex, id: string | undefined): ChallengeEntry {
+  if (id === undefined) {
+    if (list.entries.length > 1) throw new Blocked('challenge list has several challenges; pass --challenge <id> or --batch');
+    return list.entries[0]!;
+  }
+  const entry = list.entries.find(e => e.id === id);
+  if (!entry) throw new Blocked(`challenge not found in list: ${id}`);
+  return entry;
+}
+
+/** 單題入口的準備：清單只有一題，或以 `challenge` 指定其中一題。 */
 export async function prepare(options: LaunchOptions, profile: ReleaseProfile): Promise<PreparedRun> {
-  const productDir = await realpath(resolve(options.product ?? join(repoRoot, 'product')));
-  const pi = await loadPiConfig(profile.pi.configPath), secrets = [...pi.secrets];
-
-  const runsRoot = await outsideRepositories(options.runsRoot ?? join(homedir(), '.ctf-agent', 'runs'), productDir, 'run data root');
+  const location = await locate(options, profile);
   const runId = options.runId ?? `run_${randomUUID()}`;
-  if (!/^[\w.-]+$/.test(runId) || runId.startsWith('.')) throw new Blocked('invalid run id');
-  await mkdir(runsRoot, { recursive: true });
-  const runDir = join(await realpath(runsRoot), runId);
-  if (existsSync(runDir) && (await readdir(runDir)).length > 0) throw new Blocked('run directory already exists and is not empty');
-  const at = (name: string) => join(runDir, name);
-  await mkdir(runDir, { recursive: true, mode: 0o700 });
-  for (const name of ['engine', 'workspace', 'state', 'evidence']) await mkdir(at(name), { recursive: true });
+  assertRunId(runId);
+  await mkdir(location.runsRoot, { recursive: true });
+  const directories = await createRunDirectory(await realpath(location.runsRoot), runId);
 
-  const experiencePath = options.experience === 'isolated' ? at('state/experience.jsonl')
-    : options.experience ? await outsideRepositories(options.experience, productDir, 'experience file') : join(runsRoot, 'experience.jsonl');
+  const experiencePath = options.experience === 'isolated' ? join(directories.stateDir, 'experience.jsonl')
+    : options.experience ? await outsideRepositories(options.experience, location.productDir, 'experience file') : join(location.runsRoot, 'experience.jsonl');
 
-  const deployment = effectiveDeployment(profile.deployment);
-  let callbackToken: string | undefined, challenges: PreparedChallenge[];
+  const deployment = effectiveDeployment(profile.deployment), secrets = [...location.pi.secrets];
+  let callbackToken: string | undefined, challenge: PreparedChallenge;
   try {
     assertDeployment(profile, deployment, options);
-    const tokenEnv = deployment.callback?.policy === 'allowed' && deployment.callback.backend === 'remote-http-oast' ? deployment.callback.tokenEnv : undefined;
-    if (tokenEnv) {
-      callbackToken = process.env[tokenEnv];
-      if (!callbackToken) throw new Blocked(`missing callback token environment variable: ${tokenEnv}`);
-      secrets.push(callbackToken);
-    }
-    challenges = await prepareRun({ challengesPath: profile.challenges, workspace: at('workspace'), evidence: at('evidence'), secrets });
+    callbackToken = readCallbackToken(deployment);
+    if (callbackToken) secrets.push(callbackToken);
+    const list = await loadProfileChallenges(profile);
+    challenge = await pinChallenge({ list, entry: selectEntry(list, options.challenge), directories, secrets, ...(options.signal ? { signal: options.signal } : {}) });
   } catch (cause) {
-    const reason = secrets.reduce((text, s) => text.split(s).join('[redacted]'), cause instanceof Error ? cause.message : String(cause));
-    await writeFile(at('evidence/run-prep-rejection.json'), JSON.stringify({ reason, at: new Date().toISOString() }, null, 2), { flag: 'wx' });
-    throw cause instanceof Blocked ? new Blocked(reason.replace(/^blocked_configuration: /, '')) : cause;
+    if (options.signal?.aborted) throw new PreparationCancelled(directories.runDir);
+    return await rejectPreparation(directories.evidenceDir, secrets, cause);
   }
-  const { skillRoot, ...prompts } = await loadPrompts(productDir, secrets, profile.budget.solverMaxBranches > 0);
-  const toolImage = await prepareToolImage(options, challenges, at('state'), at('evidence'));
-  return {
-    runId, runDir, engineDir: at('engine'), evidenceDir: at('evidence'), stateDir: at('state'), experiencePath, secrets, ...(callbackToken ? { callbackToken } : {}),
-    pi, deployment, challenges, prompts, skillRoot, ...(toolImage ? { toolImage } : {}),
-    revision: { commit: git(repoRoot, 'rev-parse', 'HEAD') ?? 'unavailable', dirty: (git(repoRoot, 'status', '--porcelain') ?? '?') !== '' }
-  };
+  const shared = await completeAssets(options, profile, location, deployment, callbackToken);
+  const cache = (name: string) => join(homedir(), '.ctf-agent', name);
+  const toolImage = shared.image ? await prepareToolImage({
+    image: shared.image, challenge, secrets, directories, options,
+    cache: { crates: options.crateCache ?? cache('crate-cache'), deps: options.depCache ?? cache('dep-cache') },
+    ...(options.signal ? { signal: options.signal } : {})
+  }) : undefined;
+  if (options.signal?.aborted) throw new PreparationCancelled(directories.runDir);
+  return assemble(shared, { runId, experiencePath, challenge, ...(toolImage ? { toolImage } : {}) }, directories);
+}
+
+export interface BatchRunInput {
+  readonly shared: SharedReadOnlyAssets;
+  readonly list: ChallengeIndex;
+  readonly entry: ChallengeEntry;
+  readonly runId: string;
+  readonly directories: RunDirectories;
+  readonly options: Pick<LaunchOptions, 'crateCache' | 'depCache' | 'allowFakeIpProxy' | 'depProxy' | 'depTimeoutMs'>;
+  readonly limits: PrefetchRunLimits;
+  readonly signal: AbortSignal;
+}
+
+/**
+ * 批次的一題：經驗檔固定在本 run 內；可寫快取一律私有，使用者指定的 `crateCache`／`depCache` 只作唯讀預熱來源。
+ */
+export async function prepareBatchRun({ shared, list, entry, runId, directories, options, limits, signal }: BatchRunInput): Promise<PreparedRun> {
+  const secrets = [...shared.secrets];
+  let challenge: PreparedChallenge;
+  try {
+    challenge = await pinChallenge({ list, entry, directories, secrets, signal });
+  } catch (cause) {
+    if (signal.aborted) throw new PreparationCancelled(directories.runDir);
+    return await rejectPreparation(directories.evidenceDir, secrets, cause);
+  }
+  let toolImage: PreparedRun['toolImage'];
+  if (shared.image) {
+    const prefetch = join(directories.stateDir, 'prefetch');
+    await mkdir(prefetch, { mode: 0o700 });
+    toolImage = await prepareToolImage({
+      image: shared.image, challenge, secrets, directories, options, limits, signal,
+      cache: {
+        crates: join(prefetch, 'crates'), deps: join(prefetch, 'deps'),
+        ...(options.crateCache ? { crateSeed: options.crateCache } : {}), ...(options.depCache ? { depSeed: options.depCache } : {})
+      }
+    });
+  }
+  if (signal.aborted) throw new PreparationCancelled(directories.runDir);
+  return assemble(shared, { runId, experiencePath: join(directories.stateDir, 'experience.jsonl'), challenge, ...(toolImage ? { toolImage } : {}) }, directories);
 }

@@ -2,8 +2,11 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEPS_MOUNT, DEFAULT_CONTAINER_LIMITS, JobManager, ToolContainers, containerLimitArgs, type JobBinding } from '../../apps/launcher/src/job-tools.js';
-import { parseLaunchArgs } from '../../apps/launcher/src/launch.js';
+import { launch, parseLaunchArgs } from '../../apps/launcher/src/launch.js';
+import { calledTools } from '../../fixtures/scripted-model.js';
+import { fakeDocker as pathDocker } from '../helpers/fake-docker.js';
 import { realTempDir } from '../helpers/net.js';
+import { batchFixture } from '../helpers/run.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
 
 
@@ -210,5 +213,24 @@ describe('tool image option', () => {
     } finally {
       if (prev === undefined) delete process.env.CTF_DEPS; else process.env.CTF_DEPS = prev;
     }
+  });
+});
+
+describe('同行程的兩個 run 只回收自己的容器', () => {
+  it('資料根不同、run id 相同：容器名稱不撞，各自只移除自己建立的那些', async () => {
+    const cli = pathDocker(temp);
+    const fixtures = await Promise.all([1, 2].map(() => batchFixture(temp, {
+      ids: ['same'],
+      reply: request => calledTools(request).length ? { text: '停止' } : { toolCalls: [{ name: 'ctf_job_run', arguments: { probes: [{ name: 'p', argv: ['true'] }] } }] }
+    })));
+    const results = await Promise.all(fixtures.map(f => launch({ ...f.options, experience: 'isolated', runId: 'run', toolImage: 'fake-tools:latest' })));
+    expect(results.map(r => r.status)).toEqual(['completed', 'completed']);
+    const all = cli.calls();
+    const created = all.filter(c => c[0] === 'run' && c[1] === '-d').map(c => ({ name: c[c.indexOf('--name') + 1]!, owner: fixtures.findIndex(f => c.some(arg => arg.startsWith(f.dir))) }));
+    expect(created.map(c => c.owner).sort()).toEqual([0, 1]);
+    expect(new Set(created.map(c => c.name)).size).toBe(2);
+    const removals = all.filter(c => c[0] === 'rm').map(c => c.slice(2).map(name => created.find(x => x.name === name)!.owner));
+    expect(removals.sort()).toEqual([[0], [1]]);
+    expect(cli.live()).toEqual([]);
   });
 });

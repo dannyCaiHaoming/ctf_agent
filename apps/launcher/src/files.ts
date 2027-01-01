@@ -1,7 +1,7 @@
 // 雜湊、路徑包含判斷與 git 查詢：啟動檢查共用的小工具。
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { realpath } from 'node:fs/promises';
+import { link, realpath, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 
@@ -26,4 +26,19 @@ export async function nearest(path: string): Promise<string> {
   let current = path;
   while (!existsSync(current)) current = dirname(current);
   return current;
+}
+
+/**
+ * 私有檔案的兩段式發布：先寫同目錄的 UUID 暫存檔（0600），`publish` 再原子地放到目的地。
+ * 用硬連結發布，目的地已存在時失敗而不覆寫。任何失敗都只清自己的暫存檔。
+ */
+export async function stagePrivateFile(path: string, content: string): Promise<{ publish(): Promise<void>; discard(): Promise<void> }> {
+  const temp = `${path}.${randomUUID()}.tmp`;
+  const discard = () => rm(temp, { force: true });
+  try { await writeFile(temp, content, { flag: 'wx', mode: 0o600 }); }
+  catch (error) { await discard().catch(() => undefined); throw error; }
+  return {
+    publish: async () => { try { await link(temp, path); } finally { await discard().catch(() => undefined); } },
+    discard
+  };
 }

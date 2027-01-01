@@ -1,6 +1,7 @@
 /**
  * Pi 與供應商之間唯一的模型請求出口。每次嘗試固定做四件事：預算准入 → 記錄實際送出的請求主體 → 送出並計時 → 記錄輸出與用量。
- * 設了全域在途上限時，准入前先排隊取得名額，回應記錄完才釋放。
+ * 設了在途上限時，准入前先排隊取得名額；回應記錄完、且底層事件串流與已送出的請求都確認停下才歸還。
+ * dispatcher 與在途嘗試都屬於單一 gateway（即單一 run），不跨 run 共用。
  * 工具迴圈、重試時機與上下文組裝都由 Pi 負責，這裡不改寫任何內容。
  */
 import {
@@ -12,12 +13,14 @@ import { streamSimple as completionsStream } from '@earendil-works/pi-ai/api/ope
 import { streamSimple as responsesStream } from '@earendil-works/pi-ai/api/openai-responses';
 import { clampMaxTokensToContext } from '@earendil-works/pi-ai/api/simple-options';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
-import { Dispatcher1Wrapper, EnvHttpProxyAgent } from 'undici';
-import { BudgetExceeded, type BudgetPort, type RunBudget, type TokenUsage } from './budget.js';
+import { Dispatcher1Wrapper, EnvHttpProxyAgent, type Dispatcher } from 'undici';
+import { BudgetExceeded, DeadlineExceeded, type BudgetPort, type RunBudget, type TokenUsage } from './budget.js';
 import { isPlainObject, PROVIDER_TIMER_MAX_MS, type LimitField, type LoadedPiConfig, type PiProvider, type ProviderTimeouts } from './pi-config.js';
 import type { BlobRef, Trace } from './trace.js';
 
 const ABORT_GRACE_MS = 500;
+/** 收尾時等在途嘗試停下、以及等連線正常關閉的上限。 */
+const CLOSE_GRACE_MS = 1000;
 const LIMIT_FIELDS: readonly LimitField[] = ['max_tokens', 'max_completion_tokens', 'max_output_tokens'];
 /** 各 API 請求主體中屬於「上下文」的欄位；其餘欄位就是請求參數。 */
 const CONTEXT_FIELDS = ['system', 'instructions', 'messages', 'input', 'tools'];
@@ -43,8 +46,93 @@ export interface CallScope {
 export interface ModelGateway {
   /** 整個 run 的請求流水號。 */
   requests: number; trace: Trace; budget: RunBudget; providers: LoadedPiConfig['providers']; timeouts: ProviderTimeouts;
-  /** 全域在途請求上限；省略就不排隊。 */
+  /** 本 run 在途請求上限；省略就不排隊。 */
   semaphore?: RequestSemaphore;
+  /** 本 run 的模型連線；省略時第一次使用才建立 gateway 私有的一份。 */
+  transport?: RunModelTransport;
+}
+
+/** 一個 run 的模型連線。`close()` 只在底層確實停下時正常返回。 */
+export interface RunModelTransport {
+  dispatcherFor(timeoutMs: number): Dispatcher1Wrapper;
+  close(): Promise<void>;
+}
+
+/** 在期限內完成回傳 true、逾時回傳 false；期限內的失敗照常拋出，逾時後的失敗已接住。 */
+function settlesWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    work.then(() => { clearTimeout(timer); resolve(true); }, (error: unknown) => { clearTimeout(timer); reject(error); });
+  });
+}
+
+/**
+ * 讓模型請求走環境代理，且連線層時限不早於我們自己的計時器。Node 內建 fetch 的預設時限約 300 秒，
+ * 到期會被當成網路錯誤重試，掩蓋真正設定的上限。
+ */
+export class ModelTransport implements RunModelTransport {
+  readonly #dispatchers = new Map<number, Dispatcher1Wrapper>();
+
+  dispatcherFor(timeoutMs: number): Dispatcher1Wrapper {
+    let dispatcher = this.#dispatchers.get(timeoutMs);
+    if (!dispatcher) {
+      dispatcher = new Dispatcher1Wrapper(new EnvHttpProxyAgent({ allowH2: false, proxyTunnel: true, headersTimeout: timeoutMs, bodyTimeout: timeoutMs }));
+      this.#dispatchers.set(timeoutMs, dispatcher);
+    }
+    return dispatcher;
+  }
+
+  async close(): Promise<void> {
+    const dispatchers = [...this.#dispatchers.values()];
+    this.#dispatchers.clear();
+    const closing = Promise.all(dispatchers.map(d => d.close()));
+    if (await settlesWithin(closing, CLOSE_GRACE_MS).catch(() => false)) return;
+    // 等不到在途請求結束就銷毀本 run 的連線，並回報清理失敗；銷毀本身不是請求已停止的證明。
+    await Promise.all(dispatchers.map(d => d.destroy()));
+    throw new Error('model transport did not close in time');
+  }
+}
+
+interface GatewayState { readonly transport: RunModelTransport; readonly attempts: Set<Promise<unknown>>; closing: boolean }
+const states = new WeakMap<ModelGateway, GatewayState>();
+function stateOf(gateway: ModelGateway): GatewayState {
+  let state = states.get(gateway);
+  if (!state) states.set(gateway, state = { transport: gateway.transport ?? new ModelTransport(), attempts: new Set(), closing: false });
+  return state;
+}
+
+/**
+ * run 收尾：停止准入、關閉本 run 的連線，並核對已啟動的嘗試確實停下。
+ * `unconfirmed` 表示仍有嘗試無法證明已停止（它的名額不歸還）；連線關閉失敗放在 `error`。
+ */
+export async function closeModelGateway(gateway: ModelGateway): Promise<{ unconfirmed: boolean; error?: Error }> {
+  const state = stateOf(gateway);
+  state.closing = true;
+  const drain = () => settlesWithin(Promise.all(state.attempts), CLOSE_GRACE_MS);
+  await drain();
+  let error: Error | undefined;
+  try {
+    if (!await settlesWithin(state.transport.close(), 2 * CLOSE_GRACE_MS)) error = new Error('model transport did not close in time');
+  } catch (cause) { error = cause instanceof Error ? cause : new Error(String(cause)); }
+  // 銷毀連線後底層才回報失敗的請求，再等一次。
+  if (state.attempts.size) await drain();
+  return { unconfirmed: state.attempts.size > 0, ...(error ? { error } : {}) };
+}
+
+/** 觀察一次嘗試交給 dispatcher 的請求：回應完整收到或失敗才算本機 transport 停下。 */
+function observed(dispatcher: Dispatcher1Wrapper, pending: Array<Promise<void>>): Dispatcher {
+  return dispatcher.compose(dispatch => (options, handler) => {
+    let done!: () => void;
+    pending.push(new Promise<void>(resolve => { done = resolve; }));
+    // 內建 fetch 的 handler 以 `this` 存狀態，所以就地包住回呼，不另造物件。
+    const hooks = handler as unknown as Record<string, ((this: unknown, ...args: unknown[]) => unknown) | undefined>;
+    for (const name of ['onComplete', 'onError', 'onResponseEnd', 'onResponseError']) {
+      const original = hooks[name];
+      if (original) hooks[name] = function (...args) { done(); return original.apply(this, args); };
+    }
+    try { return dispatch(options, handler); }
+    catch (error) { done(); throw error; }
+  });
 }
 
 /** 整個 run（跨題目、lead、分支與驗證者）同時在途的模型請求上限；FIFO 排隊，中止就退隊，不佔名額。 */
@@ -76,18 +164,6 @@ export class RequestSemaphore {
       if (next) next(); else this.#active--;
     };
   }
-}
-
-let requestDispatcher: { dispatcher: Dispatcher1Wrapper; timeoutMs: number } | undefined;
-/**
- * 讓模型請求走環境代理，且連線層時限不早於我們自己的計時器。Node 內建 fetch 的預設時限約 300 秒，
- * 到期會被當成網路錯誤重試，掩蓋真正設定的上限。
- */
-function dispatcherFor(timeoutMs: number): Dispatcher1Wrapper {
-  if (requestDispatcher?.timeoutMs !== timeoutMs) {
-    requestDispatcher = { timeoutMs, dispatcher: new Dispatcher1Wrapper(new EnvHttpProxyAgent({ allowH2: false, proxyTunnel: true, headersTimeout: timeoutMs, bodyTimeout: timeoutMs })) };
-  }
-  return requestDispatcher.dispatcher;
 }
 
 function transport(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions): AssistantMessageEventStream {
@@ -126,6 +202,8 @@ class Clock {
   expired: string | undefined;
   constructor(private readonly limits: ProviderTimeouts) {}
   get signal() { return this.#abort.signal; }
+  /** 事件串流已終止後中止本次嘗試，收掉 adapter 沒讀完的回應；不算逾時。 */
+  abort() { this.#abort.abort(); }
   start() { this.#arm('request', this.limits.requestMs); this.#arm('header', this.limits.headerMs); }
   progress() { this.#clear('header'); this.#arm('stream_idle', this.limits.streamIdleMs); }
   stop() { for (const name of [...this.#timers.keys()]) this.#clear(name); }
@@ -153,20 +231,26 @@ class SessionStream {
   };
 
   async #attempt(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions, output: AssistantMessageEventStream): Promise<void> {
-    const { trace } = this.gateway, budget = this.#budget, provider = this.gateway.providers[model.provider];
+    const { trace } = this.gateway, budget = this.#budget, provider = this.gateway.providers[model.provider], state = stateOf(this.gateway);
     const kind = this.scope.kind();
     let startedAt = Date.now(), queueWaitMs: number | undefined, release: (() => void) | undefined;
     // 壓縮只是整理既有對話；長思考曾吃光摘要的輸出額度。
     if (kind === 'compaction') options = { ...options, reasoning: undefined };
     let request: number | undefined, cap: number | undefined, status: number | undefined, firstTokenMs: number | undefined;
+    /** 是否已進入實際 `fetch`；之後不論結果如何都不退還模型呼叫。 */
+    let entered = false;
+    /** adapter 啟動後才有：事件串流終止且已送出的請求完成時解析。 */
+    let stoppedTransport: Promise<unknown> | undefined;
     let closed = false, partial: AssistantMessage | undefined, final: AssistantMessage | undefined, refusal: Error | undefined;
     const clock = new Clock({ ...provider?.timeouts, ...this.gateway.timeouts });
     try {
       const field = provider?.limitFields[model.id];
       if (!provider || !field) throw new Refused('model is not declared in the Pi config');
+      if (state.closing) throw new Refused('model gateway is closed');
       options.signal?.throwIfAborted();
       // 已回報的分支不再佔排隊名額；取得名額後 admitModelCall 會再查一次（排隊期間可能剛登記回報）。
       budget.assertOpen?.();
+      budget.assertWithinDeadline();
       const { semaphore } = this.gateway;
       if (semaphore) {
         const queuedAt = Date.now();
@@ -180,29 +264,51 @@ class SessionStream {
       }
       const wanted = Math.min(clampMaxTokensToContext(model, context, model.maxTokens), options.maxTokens ?? Number.MAX_SAFE_INTEGER);
       const admitted = cap = budget.admitModelCall(wanted);
+      const signal = options.signal ? AbortSignal.any([options.signal, clock.signal]) : clock.signal;
+      const dispatches: Array<Promise<void>> = [];
+      /** 送出前的最後准入：已結束的嘗試或已截止的 run 一律拒絕，並記下拒絕原因。 */
+      const gate = () => {
+        try {
+          budget.assertWithinDeadline();
+          if (closed || state.closing) throw new Refused('the attempt has already ended');
+        } catch (error) { refusal = error as Error; throw error; }
+        // 取消與請求逾時由 #outcome 依事實分類，不另記拒絕原因。
+        signal.throwIfAborted();
+      };
       let sends = 0;
       const send: FetchFunction = async (input, init) => {
         // 一次嘗試只准一次 HTTP；adapter 自行重送會繞過預算與紀錄。3xx 不跟隨，避免金鑰送到別的來源。
         if (++sends > 1) throw refusal = new Refused('the adapter attempted a second HTTP request');
-        try { request = this.#recordRequest(model, kind, init?.body, options.reasoning, queueWaitMs); } catch (error) { refusal = error as Error; throw error; }
+        gate();
+        let delivered: () => void;
+        try { ({ request, delivered } = this.#recordRequest(model, kind, init?.body, options.reasoning, queueWaitMs)); }
+        catch (error) { refusal = error as Error; throw error; }
+        // 紀錄寫入期間仍可能到期；此時這筆請求以 `sent:false` 回應結案，不算送達。
+        gate();
+        delivered();
         const limit = typeof this.gateway.timeouts.requestMs === 'number' ? this.gateway.timeouts.requestMs : PROVIDER_TIMER_MAX_MS;
-        const extended: RequestInit & { dispatcher: Dispatcher1Wrapper } = { ...init, redirect: 'manual', dispatcher: dispatcherFor(limit) };
+        const extended: RequestInit & { dispatcher: Dispatcher } = { ...init, redirect: 'manual', dispatcher: observed(state.transport.dispatcherFor(limit), dispatches) };
+        entered = true;
         return globalThis.fetch(input, extended);
       };
-      const signal = options.signal ? AbortSignal.any([options.signal, clock.signal]) : clock.signal;
       clock.start();
       const events = transport({ ...model, maxTokens: admitted }, context, {
         ...options, maxTokens: admitted, maxRetries: 0, signal, deferred: false, disableContinuation: true, timeoutMs: PROVIDER_TIMER_MAX_MS, fetch: send,
         onPayload: async (payload, target) => {
+          if (closed) throw new Refused('the attempt has already ended');
           const actual = await options.onPayload?.(payload, target) ?? payload;
           try { assertCap(provider, actual, field, admitted); } catch (error) { refusal = error as Error; throw error; }
           return actual;
         },
-        onResponse: async (response, target) => { status = response.status; clock.progress(); await options.onResponse?.(response, target); }
+        onResponse: async (response, target) => {
+          if (closed) return;
+          status = response.status; clock.progress(); await options.onResponse?.(response, target);
+        }
       });
       const consume = async () => {
         for await (const event of events) {
-          if (closed) return;
+          // 對 Pi 的輸出結束後仍讀到底層終止，才知道它是否停下。
+          if (closed) continue;
           if (event.type === 'done') { final = event.message; return; }
           if (event.type === 'error') { final = event.error; return; }
           partial = event.partial;
@@ -211,8 +317,13 @@ class SessionStream {
           output.push(event);
         }
       };
+      const consumed = consume();
+      const stopping = consumed.catch(() => undefined).then(() => { clock.abort(); return Promise.all(dispatches); });
+      stoppedTransport = stopping;
+      state.attempts.add(stopping);
+      void stopping.then(() => state.attempts.delete(stopping));
       // 中止後給 adapter 一小段時間交回部分內容，之後不再等它。
-      await Promise.race([consume(), new Promise<void>(resolve => {
+      await Promise.race([consumed, new Promise<void>(resolve => {
         const later = () => { setTimeout(resolve, ABORT_GRACE_MS).unref(); };
         if (signal.aborted) later(); else signal.addEventListener('abort', later, { once: true });
       })]);
@@ -223,11 +334,20 @@ class SessionStream {
     const message = this.#outcome(model, final, partial, refusal, clock.expired, options.signal?.aborted === true);
     try {
       const usage = reportedUsage(message);
-      if (cap !== undefined) budget.settleModelCall(cap, usage);
-      this.#recordResponse(request, kind, message, { startedAt, status, firstTokenMs, timeout: clock.expired, usage, queueWaitMs });
+      // 只有因截止或取消而確認沒進入 fetch 的准入可以撤銷；其他已准入的呼叫照原規則記帳。
+      if (cap !== undefined) {
+        if (!entered && (refusal instanceof DeadlineExceeded || options.signal?.aborted)) budget.cancelUnsentModelCall(cap);
+        else budget.settleModelCall(cap, usage);
+      }
+      this.#recordResponse(request, entered, kind, message, { startedAt, status, firstTokenMs, timeout: clock.expired, usage, queueWaitMs });
     } catch (error) { refusal ??= error as Error; }
-    finally { release?.(); }
-    if (refusal instanceof BudgetExceeded || trace.failure) this.scope.onFatal(trace.failure ?? refusal!);
+    finally {
+      // 底層尚未確認停下時名額留在本 run，停下後才歸還；收尾仍未停下就回報交接未確認。
+      const slot = release;
+      if (slot && stoppedTransport) void stoppedTransport.then(slot);
+      else slot?.();
+    }
+    if (refusal instanceof BudgetExceeded || refusal instanceof DeadlineExceeded || trace.failure) this.scope.onFatal(trace.failure ?? refusal!);
     if (message.stopReason === 'error' || message.stopReason === 'aborted') output.push({ type: 'error', reason: message.stopReason, error: message });
     else output.push({ type: 'done', reason: message.stopReason as 'stop', message });
     output.end();
@@ -236,6 +356,8 @@ class SessionStream {
   #outcome(model: Model<Api>, final: AssistantMessage | undefined, partial: AssistantMessage | undefined, refusal: Error | undefined, expired: string | undefined, aborted: boolean): AssistantMessage {
     const base = final ?? partial ?? emptyMessage(model);
     if (final && final.stopReason !== 'error' && final.stopReason !== 'aborted') return final;
+    // run 截止不是供應商錯誤：用 aborted 結束，Pi 不重試、也不留下 retryOf。
+    if (refusal instanceof DeadlineExceeded) return { ...base, stopReason: 'aborted', errorMessage: refusal.message };
     if (aborted) return { ...base, stopReason: 'aborted', errorMessage: 'request was aborted' };
     if (refusal) return { ...base, stopReason: 'error', errorMessage: refusal.message };
     // 寫成 Pi 認得的暫時性錯誤：模型請求沒有外部副作用，逾時可依 maxProviderRetries 重試。
@@ -243,8 +365,8 @@ class SessionStream {
     return { ...base, stopReason: 'error', errorMessage: final?.errorMessage ?? 'provider stream ended without a result' };
   }
 
-  /** 記錄 fetch 收到的主體本身，也就是真正送出的內容，而不是組裝前的中間結構。 */
-  #recordRequest(model: Model<Api>, kind: 'turn' | 'compaction', body: unknown, reasoning: unknown, queueWaitMs: number | undefined): number {
+  /** 記錄 fetch 收到的主體本身，也就是真正送出的內容，而不是組裝前的中間結構。`delivered` 只在確定送出時呼叫。 */
+  #recordRequest(model: Model<Api>, kind: 'turn' | 'compaction', body: unknown, reasoning: unknown, queueWaitMs: number | undefined): { request: number; delivered: () => void } {
     const { trace } = this.gateway, { session, role, challenge } = this.scope;
     if (typeof body !== 'string') throw new Refused('request body cannot be recorded');
     const payload = JSON.parse(body) as Record<string, unknown>;
@@ -263,19 +385,23 @@ class SessionStream {
       ...(kind === 'turn' ? { context: { messages: ids.length, added: ids.flatMap((id, i) => this.#previous.includes(id) ? [] : [i]), removed: this.#previous.filter(id => !ids.includes(id)).map(id => ({ $blob: id })) } } : {}),
       budgetBefore: this.#budget.remaining(), ...(queueWaitMs !== undefined ? { queueWaitMs } : {})
     });
-    if (kind === 'turn') this.#previous = ids;
-    this.scope.onRequest(n, Array.isArray(messages) ? messages : []);
-    return n;
+    return {
+      request: n,
+      delivered: () => {
+        if (kind === 'turn') this.#previous = ids;
+        this.scope.onRequest(n, Array.isArray(messages) ? messages : []);
+      }
+    };
   }
 
-  #recordResponse(request: number | undefined, kind: string, message: AssistantMessage, facts: { startedAt: number; status?: number; firstTokenMs?: number; timeout?: string; usage?: TokenUsage; queueWaitMs?: number }): void {
+  #recordResponse(request: number | undefined, sent: boolean, kind: string, message: AssistantMessage, facts: { startedAt: number; status?: number; firstTokenMs?: number; timeout?: string; usage?: TokenUsage; queueWaitMs?: number }): void {
     const { session, role } = this.scope;
     const failed = message.stopReason === 'error' || message.stopReason === 'aborted';
     const texts = message.content.flatMap(part => part.type === 'text' ? [part.text] : []);
     const reasoning = message.content.flatMap(part => part.type === 'thinking' && part.thinking ? [part.thinking] : []);
     const calls = message.content.flatMap(part => part.type === 'toolCall' ? [{ id: part.id, name: part.name, arguments: part.arguments }] : []);
     this.gateway.trace.event('model.response', {
-      request: request ?? null, ...(request === undefined ? { sent: false } : {}), session, role, kind,
+      request: request ?? null, ...(sent ? {} : { sent: false }), session, role, kind,
       text: texts.join(''), reasoning: reasoning.length ? reasoning.join('\n') : null, toolCalls: calls,
       // 牆鐘回跳時不記負值。
       finishReason: message.stopReason, usage: facts.usage ?? 'unavailable', latencyMs: Math.max(0, Date.now() - facts.startedAt),
@@ -283,8 +409,8 @@ class SessionStream {
       ...(failed ? { error: message.errorMessage ?? null } : {}), ...(facts.timeout ? { timeout: facts.timeout } : {}),
       ...(message.stopReason === 'aborted' ? { cancelled: true } : {})
     });
-    this.#retryOf = message.stopReason === 'error' && kind === 'turn' ? request : undefined;
-    if (request !== undefined) this.scope.onResponse(request, message);
+    this.#retryOf = message.stopReason === 'error' && kind === 'turn' && sent ? request : undefined;
+    if (request !== undefined && sent) this.scope.onResponse(request, message);
   }
 }
 

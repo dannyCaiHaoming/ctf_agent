@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
-import { BranchBudget, BranchBudgetExceeded, BranchClosed, branchReportReserveMs, BudgetExceeded, RunBudget } from '../../apps/launcher/src/budget.js';
+import { planBatch } from '../../apps/launcher/src/allocation.js';
+import { BranchBudget, BranchBudgetExceeded, BranchClosed, branchReportReserveMs, BudgetExceeded, DeadlineExceeded, RunBudget } from '../../apps/launcher/src/budget.js';
 import { RequestSemaphore } from '../../apps/launcher/src/model-stream.js';
 import type { Budget } from '../../apps/launcher/src/profile.js';
 
@@ -140,4 +141,86 @@ it('全域請求名額：依序排隊，中止即退隊不佔名額，重複釋�
   (await third)();
   expect(order).toEqual(['dropped', 'second', 'third']);
   await expect(slots.acquire(cancelled.signal)).rejects.toThrow('stop');
+});
+
+// ---- 批次子 run：origin 名額、窗口起點、硬截止與未送出撤銷（L1） ----
+
+const originLimits = { ...shared, httpRatePerSecond: 2, httpBurst: 3, maxHttpHops: 100 };
+const admitted = (budget: RunBudget, origin: string) => typeof budget.admitHop(origin) === 'function';
+
+it('L1-12: 下一波重用同一名額時從 0 起算，上一波最後瞬間用盡突發量也不重新發滿', () => {
+  const planned = planBatch({ batchId: 'b', budget: { ...originLimits, wallClockMs: 20_000 }, concurrency: 1, runId: String,
+    challenges: ['a', 'b'].map(id => ({ id, origins: ['http://t.test'] })) });
+  let now = 9_999;
+  const run = (wave: number) => {
+    const limits = planned.runs[wave]!.limits;
+    return new RunBudget(limits.budget, (wave + 1) * 10_000, () => now, { origins: limits.origins, windowStart: wave * 10_000 });
+  };
+  const first = run(0);
+  expect([1, 2, 3, 4].map(() => admitted(first, 'http://t.test'))).toEqual([true, true, true, false]);
+  now = 10_000;
+  const second = run(1);
+  expect(admitted(second, 'http://t.test')).toBe(false);
+  now = 10_500;
+  expect([admitted(second, 'http://t.test'), admitted(second, 'http://t.test')]).toEqual([true, false]);
+});
+
+it('L1-13: 小數速率均分後不超過原值，均分到 0 就拒絕；時間回退不重複計時，undo 只退一次', () => {
+  const split = (rate: number, count: number) => planBatch({ batchId: 'b', budget: { ...originLimits, httpRatePerSecond: rate, httpBurst: count }, runId: String,
+    challenges: Array.from({ length: count }, (_, i) => ({ id: `c${i}`, origins: ['http://t.test'] })) }).runs.map(r => r.limits.origins.get('http://t.test')!.ratePerSecond);
+  for (const [rate, count] of [[0.5, 3], [0.1, 7], [1, 3], [20, 9]] as const) {
+    const shares = split(rate, count);
+    expect(shares.every(value => value > 0)).toBe(true);
+    // 逐份以精確二進位分數相加，和不大於原值。
+    const exact = (value: number) => { const view = new DataView(new ArrayBuffer(8)); view.setFloat64(0, value); const bits = view.getBigUint64(0); const exp = Number((bits >> 52n) & 0x7ffn); const frac = bits & 0xfffffffffffffn; return [exp ? frac | (1n << 52n) : frac, (exp || 1) - 1075] as const; };
+    const parts = [...shares, rate].map(exact), low = Math.min(...parts.map(([, e]) => e));
+    const scaled = parts.map(([m, e]) => m << BigInt(e - low)), total = scaled.pop()!;
+    expect(scaled.reduce((a, b) => a + b, 0n) <= total).toBe(true);
+  }
+  expect(() => split(Number.MIN_VALUE, 2)).toThrow('budget.httpRatePerSecond cannot be divided');
+
+  let now = 1000;
+  const budget = new RunBudget({ ...originLimits, httpRatePerSecond: 1, httpBurst: 1 }, Infinity, () => now);
+  const undo = budget.admitHop('x') as () => void;
+  now = 500;
+  expect(admitted(budget, 'x')).toBe(false);
+  now = 1999;
+  expect(admitted(budget, 'x')).toBe(false);
+  undo(); undo();
+  expect(budget.hops).toBe(0);
+  expect([admitted(budget, 'x'), admitted(budget, 'x')]).toEqual([true, false]);
+});
+
+it('L1-21: 初始 token 為 0 時以窗口起點補充，第一次申請的時間不當作起點', () => {
+  let now = 1500;
+  const budget = new RunBudget(originLimits, Infinity, () => now, { origins: new Map([['o', { burst: 3, ratePerSecond: 2, initialTokens: 0 }]]), windowStart: 1000 });
+  expect([admitted(budget, 'o'), admitted(budget, 'o')]).toEqual([true, false]);
+});
+
+it('L1-22: 到達硬截止的 hop 先停止 run 再拒單，不增加 hop 也不消耗 token', () => {
+  let now = 999, stops = 0;
+  const budget = new RunBudget(originLimits, 1000, () => now);
+  budget.onDeadline(() => { stops++; });
+  const branch = new BranchBudget(budget, 900, 800, () => now);
+  now = 1000;
+  expect([budget.admitHop('x'), branch.admitHop('x'), budget.admitHttp('c', false)]).toEqual(['deadline', 'deadline', 'deadline']);
+  expect(stops).toBeGreaterThan(0);
+  expect([budget.hops, branch.hops]).toEqual([0, 0]);
+  expect(() => budget.admitModelCall(1)).toThrow(DeadlineExceeded);
+  expect(() => branch.admitModelCall(1)).toThrow(DeadlineExceeded);
+  expect(() => branch.checkJobAvailable()).toThrow(DeadlineExceeded);
+  expect(budget.snapshot()).toMatchObject({ modelCalls: 0, jobs: 0, httpHops: 0 });
+});
+
+it('L1-23: 撤銷一筆未送出的預留只退回該筆父與分支計數', () => {
+  const parent = new RunBudget({ ...shared, maxObservableTokens: 300 }, Infinity, () => 0);
+  const branch = new BranchBudget(parent, Infinity, Infinity, () => 0);
+  const mine = branch.admitModelCall(100), lead = parent.admitModelCall(100), other = branch.admitModelCall(100);
+  branch.cancelUnsentModelCall(mine);
+  expect([parent.modelCalls, branch.modelCalls, parent.tokens, parent.usageUnavailable, branch.usageUnavailable]).toEqual([2, 1, 0, 0, 0]);
+  // 只有撤銷的那筆預留釋出。
+  expect(parent.admitModelCall(1000)).toBe(100);
+  parent.settleModelCall(lead, usage(1, 1));
+  branch.settleModelCall(other, usage(2, 3));
+  expect([parent.modelCalls, branch.modelCalls, parent.tokens, branch.tokens]).toEqual([3, 1, 7, 5]);
 });

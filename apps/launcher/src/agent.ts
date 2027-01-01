@@ -198,14 +198,16 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
         toolCallId: callID, tool: tool.name, args, startedAt: Date.now()
       };
       outcomes.set(callID, record);
-      const control = new AbortController();
-      const deadline = Math.min((options.budget ?? gateway.budget).deadline, Date.now() + (tool.timeout?.(args) ?? 15_000));
+      const control = new AbortController(), shared = options.budget ?? gateway.budget;
+      const deadline = Math.min(shared.deadline, Date.now() + (tool.timeout?.(args) ?? 15_000));
       const forward = () => control.abort('cancelled');
       signal?.addEventListener('abort', forward, { once: true });
       if (signal?.aborted) forward();
       const timer = setTimeout(() => control.abort('deadline'), Math.min(2 ** 31 - 1, Math.max(0, deadline - Date.now())));
       try {
         control.signal.throwIfAborted();
+        // run 已截止就不開始任何工具；檢查本身會先停止整個 run。
+        shared.assertWithinDeadline();
         const outcome = record.outcome = await tool.run(args, { id: callID, signal: control.signal, deadline });
         const text = typeof outcome.value === 'string' ? outcome.value : JSON.stringify(outcome.value);
         return {
@@ -221,7 +223,7 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
   }));
 
   /**
-   * solver 的 CTF 摘要。回傳 undefined 時由 Pi 預設摘要接手；run 正在停止（預算、紀錄失敗、中止）時取消，
+   * solver 的 CTF 摘要。回傳 undefined 時由 Pi 預設摘要接手；run 正在停止（預算、截止、紀錄失敗、中止）時取消，
    * 不再多送請求。錯誤一律在這裡處理：Pi 把 hook 拋出的例外視為擴充故障並停止 run。
    * length 失敗當次重試一次（輸出上限不變）；其他失敗才累計，達門檻後每 CUSTOM_COMPACTION_RETRY_EVERY 個 cycle 再試。
    */
@@ -229,7 +231,13 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
     const { preparation: p } = event;
     const cancel = (cancelReason: CompactionCancelReason) => { compactionAttempt = { source: 'custom', cancelReason }; return { cancel: true as const }; };
     const fallback = (fallbackReason: CompactionFallbackReason) => { compactionAttempt = { source: 'fallback', fallbackReason }; return undefined; };
-    const stopping = (): CompactionCancelReason | undefined => trace.failure ? 'trace_failure' : event.signal.aborted ? 'aborted' : undefined;
+    const stopping = (): CompactionCancelReason | undefined => {
+      if (trace.failure) return 'trace_failure';
+      if (event.signal.aborted) return 'aborted';
+      // 中止訊號可能還沒到：截止後同樣取消，不重試摘要、也不退回 Pi 預設摘要（那會再送一個請求）。
+      try { (options.budget ?? gateway.budget).assertWithinDeadline(); } catch { return 'aborted'; }
+      return undefined;
+    };
     const before = stopping();
     if (before) return cancel(before);
     if (customCompactionFailures >= MAX_CUSTOM_COMPACTION_FAILURES && cycle % CUSTOM_COMPACTION_RETRY_EVERY !== 0) return undefined;

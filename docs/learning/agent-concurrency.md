@@ -38,7 +38,7 @@
 
 以一個**離線文件分析**情境為例：要檢視一份本地專案目錄，同時核對依賴清單、設定檔與目錄結構。Agent 系統裡有四層可以並發：
 
-1. **任務層**：同時執行多個獨立任務（`launch.ts` 以 `Promise.all` 並行各題 `solve()`）。
+1. **任務層**：同時執行多個獨立任務（批次入口 `batch.ts` 按固定波次並行各題的獨立 run；這份快照當時是 `launch.ts` 以 `Promise.all` 直接並行各題 `solve()`）。
 2. **子代理／分支層**：lead 拆出多個獨立上下文的 branch 分頭讀檔，再各自交回結構化摘要（`solve.ts` `runBranches()`）。
 3. **工具批次層**：單一模型回覆一次送出多個 tool calls（如 3 個 `ctf_workspace_read`），由框架並行執行。
 4. **工具內部層**：單次工具呼叫內多路執行（如 `ctf_job_run` 帶 3 個唯讀 `probes` 並行檢查，上限 `PROBE_PARALLEL_LIMIT = 4`；或 `ctf_http_batch`）。

@@ -35,8 +35,15 @@ export interface SolveContext {
   fatal(error: Error): void;
 }
 
-/** run 已停止就不再開會話或送請求；Pi 的 abort() 對閒置會話無效，所以每一步都同步檢查。 */
-const runHalted = (ctx: SolveContext): boolean => !!ctx.stopped() || ctx.signal.aborted;
+/**
+ * run 已停止或已到硬截止就不再開會話、送請求或做有副作用的事；Pi 的 abort() 對閒置會話無效，所以每一步都同步檢查。
+ * 截止檢查本身會先停止 run，所以之後讀到的停止原因是 `deadline`，不依賴 timer 先觸發。
+ */
+function runHalted(ctx: SolveContext): boolean {
+  try { ctx.services.budget.assertWithinDeadline(); }
+  catch { return true; }
+  return !!ctx.stopped() || ctx.signal.aborted;
+}
 
 async function bind(ctx: SolveContext, state: ChallengeState, role: SessionBinding['role'], session: string): Promise<SessionBinding> {
   const base = dirname(state.challenge.materialsDir), callbacks = role === 'solver' && ctx.services.callbacks.availability().status === 'available';
@@ -227,7 +234,7 @@ export function fitReinjection(input: ReinjectSections, maxBytes: number) {
 /** 開一個只看得到固定候選包的驗證會話，等它登記報告後回傳宿主重查過的結果。 */
 async function verify(ctx: SolveContext, parent: SessionBinding, number: number, version: string, call: ToolCall): Promise<unknown> {
   const { candidates, trace, run } = ctx.services, { state } = parent, challenge = state.challenge.id;
-  const active = () => { call.signal.throwIfAborted(); if (ctx.stopped()) throw new ToolRefused('run stopped'); };
+  const active = () => { call.signal.throwIfAborted(); if (runHalted(ctx)) throw new ToolRefused('run stopped'); };
   const child = await bind(ctx, state, 'verifier', `${challenge}-verifier-${number}`);
   const manifest = await candidates.packages.manifest(run, challenge, version, active);
   const verification = await candidates.open({ execution: child.execution, session: child.session, challenge, version, workDir: child.roots.workDir }, active);
@@ -246,14 +253,16 @@ async function verify(ctx: SolveContext, parent: SessionBinding, number: number,
   let agent: Agent | undefined, reply: Reply | undefined, failure: string | undefined, unregister = () => {};
   const abort = () => { void agent?.abort(); };
   try {
-    agent = await open(ctx, child, verifierTools(ctx.services, child, verification, active));
-    unregister = ctx.register(agent);
-    call.signal.addEventListener('abort', abort, { once: true });
-    if (call.signal.aborted) abort();
-    // 中止後 Pi 的 abort() 對閒置會話無效，所以送出前同步檢查。
-    const halted = () => call.signal.aborted || !!ctx.stopped();
-    if (!halted()) reply = await agent.ask(text, 'task');
-    if (reply && !verification.result && !reply.error && !halted()) reply = await agent.ask('你還沒有登記 ctf_verification_report。請依目前證據登記一次；無法判斷就用 judgment "inconclusive"。', 'continue');
+    // 中止後 Pi 的 abort() 對閒置會話無效，所以開會話與送出前都同步檢查。
+    const halted = () => call.signal.aborted || runHalted(ctx);
+    if (!halted()) {
+      agent = await open(ctx, child, verifierTools(ctx.services, child, verification, active));
+      unregister = ctx.register(agent);
+      call.signal.addEventListener('abort', abort, { once: true });
+      if (call.signal.aborted) abort();
+      if (!halted()) reply = await agent.ask(text, 'task');
+      if (reply && !verification.result && !reply.error && !halted()) reply = await agent.ask('你還沒有登記 ctf_verification_report。請依目前證據登記一次；無法判斷就用 judgment "inconclusive"。', 'continue');
+    }
   } catch (error) { failure = String(error instanceof Error ? error.message : error); }
   finally { call.signal.removeEventListener('abort', abort); unregister(); agent?.close(); await ctx.services.jobs.cancelAll(child.session); }
 
@@ -361,7 +370,7 @@ async function runBranch(ctx: SolveContext, parent: SessionBinding, toolCallId: 
   trace.event('handoff.dispatch', { ...facts, from: parent.session, to: session, httpMode, subBudget: { seconds }, text });
 
   // 中止後 Pi 的 abort() 對閒置會話無效，已中止的訊號也不再觸發新監聽，所以每一步都同步檢查。
-  const halted = () => signal.aborted || !!ctx.stopped();
+  const halted = () => signal.aborted || runHalted(ctx);
   let agent: Agent | undefined, activeStart: number | undefined, activeEnd: number | undefined, error: string | undefined, cleanupError: string | undefined;
   let unregister = () => {}, reminded = false;
   // 同時關閉分支預算：abort() 落在送出前的空窗時，仍擋住之後的模型與工具准入。
@@ -379,7 +388,7 @@ async function runBranch(ctx: SolveContext, parent: SessionBinding, toolCallId: 
   try {
     const binding = await bind(ctx, state, 'branch', session);
     if (!halted()) {
-      const active = () => { if (ctx.stopped()) throw new ToolRefused('run stopped'); };
+      const active = () => { if (runHalted(ctx)) throw new ToolRefused('run stopped'); };
       agent = await open(ctx, binding, branchTools({ ...ctx.services, budget }, binding, branch, active), { budget, peekTurnEnd: reminder, commitTurnEnd: () => { reminded = true; }, buildCompaction: reinject });
       unregister = ctx.register(agent);
       // 活躍窗口只量送出訊息到它結束：開會話期間就取消的分支沒有窗口，關閉與回收也不算。
@@ -471,7 +480,7 @@ class BranchSupervisor {
     const { solverMaxBranches, solverBranchAutoStart } = budget.limits;
     if (solverMaxBranches <= 0 || !solverBranchAutoStart) return 0;
     const branches = autoBranchRequests(challenge).slice(0, solverMaxBranches);
-    // 沒有對應的模型工具呼叫；代號帶題目與批次序號，多題不撞名。
+    // 沒有對應的模型工具呼叫；代號帶題目與批次序號，同一 run 內不撞名。
     const toolCallId = `auto-branch-${challenge.id}-${this.batches + 1}`;
     const record = (status: 'started' | 'refused' | 'skipped', reason: string | null = null) =>
       trace.event('branch.auto', { session: this.parent.session, role: 'solver', challenge: challenge.id, toolCallId, trigger: 'auto', status, reason, requested: branches.length });
@@ -731,7 +740,7 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
   };
   const binding = await bind(ctx, state, 'solver', `${challenge.id}-solver`);
   const branches = new BranchSupervisor(ctx, binding);
-  const active = () => { if (ctx.stopped()) throw new ToolRefused('run stopped'); };
+  const active = () => { if (runHalted(ctx)) throw new ToolRefused('run stopped'); };
   const at = { session: binding.session, role: 'solver' as const, challenge: challenge.id };
   trace.event('host.answer_format', { ...at, armed: challenge.answerFormat !== null, prefix: challenge.answerFormat?.prefix ?? null });
   const traceErrors = (stage: string, error: unknown) => {

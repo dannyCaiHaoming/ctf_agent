@@ -1,14 +1,56 @@
 // Maven Central 相依的解析、校驗與暫存。
 // 組合 pom 解析與雜湊快取；網路呼叫由上層以 fetchFn 注入。
+// 快取與唯讀預熱來源的成品都要通過完整校驗與本題額度後才進 stage；掛載只指向 stage。
 
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Mount } from '../crate-prefetch.js';
-import { fileExists, sha1Hex, sha256Hex } from './files.js';
+import { meteredFetch, readCacheFile, readSeed, sha1Hex, sha256Hex, withCacheLock } from './files.js';
 import { artifactExtension, isPinnedVersion, isSafeCoord, mavenArtifactUrl, mavenRelDir, mavenSettingsXml, parsePomXml, resolveProps } from './pom.js';
 import {
-  DEP_CAPS, DepPrefetchFailed, MAVEN_CENTRAL_HOST, MAVEN_REPO_MOUNT, MAVEN_SETTINGS_MOUNT, type FoundMaterialFile, type MavenPrefetchSummary, type ParsedPom
+  ByteMeter, DEP_CAPS, DepPrefetchFailed, MAVEN_CENTRAL_HOST, MAVEN_REPO_MOUNT, MAVEN_SETTINGS_MOUNT, type DepPrefetchOptions, type FoundMaterialFile, type MavenPrefetchSummary, type ParsedPom
 } from './types.js';
+
+type FetchFn = NonNullable<DepPrefetchOptions['fetch']>;
+interface Verified { data: Buffer; algo: 'sha256' | 'sha1'; hex: string }
+const SIDECARS = [['sha256', /^[0-9a-f]{64}$/, sha256Hex], ['sha1', /^[0-9a-f]{40}$/, sha1Hex]] as const;
+const OVER_BYTES = 'maven_byte_limit';
+
+/**
+ * 讀一組「成品＋校驗檔」並完整驗證。`.sha256` 存在就只認它，只有不存在時才看 `.sha1`，
+ * 較弱的校驗檔不能蓋過已不符的 SHA-256。超過單件上限回 `too_large`，呼叫端直接拒絕、不改走下載。
+ */
+async function verified(read: (suffix: string, maxBytes: number) => Promise<Buffer | 'too_large' | undefined>): Promise<Verified | 'too_large' | undefined> {
+  const data = await read('', DEP_CAPS.mavenArtifactBytes);
+  if (data === 'too_large' || data === undefined) return data;
+  for (const [algo, pattern, digest] of SIDECARS) {
+    const sidecar = await read(`.${algo}`, 1024);
+    if (sidecar === undefined) continue;
+    if (sidecar === 'too_large') return undefined;
+    const hex = sidecar.toString('utf8').trim().split(/\s+/)[0]!.toLowerCase();
+    return pattern.test(hex) && digest(data) === hex ? { data, algo, hex } : undefined;
+  }
+  return undefined;
+}
+
+/** 先寫自己的暫存檔，再在該成品的鎖內原子發布成品與校驗檔；讀取者也持同一把鎖。 */
+async function publishArtifact(cacheFile: string, { data, algo, hex }: Verified, signal: AbortSignal | undefined): Promise<void> {
+  const temp = `${cacheFile}.${randomUUID()}.tmp`, sidecar = `${cacheFile}.${algo}`, sidecarTemp = `${sidecar}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temp, data, { flag: 'wx' });
+    await writeFile(sidecarTemp, `${hex}\n`, { flag: 'wx' });
+    await withCacheLock(`${cacheFile}.lock`, async () => {
+      // 另一種演算法的舊校驗檔不可留著：它會讓新成品一直不命中，或被舊值認可。
+      await rm(`${cacheFile}.${algo === 'sha256' ? 'sha1' : 'sha256'}`, { force: true });
+      await rename(temp, cacheFile);
+      await rename(sidecarTemp, sidecar);
+    }, signal);
+  } finally {
+    await rm(temp, { force: true });
+    await rm(sidecarTemp, { force: true });
+  }
+}
 
 async function fetchVerifiedMavenFile(params: {
   groupId: string;
@@ -17,8 +59,11 @@ async function fetchVerifiedMavenFile(params: {
   ext: string;
   classifier?: string;
   cacheDir: string;
+  seed?: string;
   stageDir: string;
-  fetchFn: (url: string, opts: { allowlist: ReadonlySet<string>; maxBytes: number }) => Promise<Uint8Array>;
+  meter: ByteMeter;
+  signal?: AbortSignal;
+  fetchFn: FetchFn;
 }): Promise<{ bytes: number; data: Uint8Array; cacheHit: boolean }> {
   const allowlist = new Set([MAVEN_CENTRAL_HOST]);
   const suffix = params.classifier ? `-${params.classifier}` : '';
@@ -27,48 +72,56 @@ async function fetchVerifiedMavenFile(params: {
   const cacheSubdir = join(params.cacheDir, 'maven', relDir);
   const stageSubdir = join(params.stageDir, relDir);
   const cacheFile = join(cacheSubdir, filename);
-  const cacheSha256 = `${cacheFile}.sha256`;
-  const cacheSha1 = `${cacheFile}.sha1`;
+  const { meter, signal, seed } = params;
 
   await mkdir(cacheSubdir, { recursive: true });
   await mkdir(stageSubdir, { recursive: true });
+  const stage = async ({ data, algo, hex }: Verified, cacheHit: boolean) => {
+    await writeFile(join(stageSubdir, filename), data);
+    await writeFile(join(stageSubdir, `${filename}.${algo}`), `${hex}\n`);
+    return { bytes: data.length, data, cacheHit };
+  };
+  const accept = (data: Uint8Array) => { if (!meter.take(data.length)) throw new DepPrefetchFailed(OVER_BYTES); };
 
   // Cache hit: verify against stored sidecar digest before staging.
-  if (await fileExists(cacheFile)) {
-    const cached = await readFile(cacheFile);
-    if (cached.length <= DEP_CAPS.mavenArtifactBytes) {
-      if (await fileExists(cacheSha256)) {
-        const expected = (await readFile(cacheSha256, 'utf8')).trim().split(/\s+/)[0]!.toLowerCase();
-        if (/^[0-9a-f]{64}$/.test(expected) && sha256Hex(cached) === expected) {
-          await writeFile(join(stageSubdir, filename), cached);
-          await writeFile(join(stageSubdir, `${filename}.sha256`), `${expected}\n`);
-          return { bytes: cached.length, data: cached, cacheHit: true };
-        }
-      } else if (await fileExists(cacheSha1)) {
-        const expected = (await readFile(cacheSha1, 'utf8')).trim().split(/\s+/)[0]!.toLowerCase();
-        if (/^[0-9a-f]{40}$/.test(expected) && sha1Hex(cached) === expected) {
-          await writeFile(join(stageSubdir, filename), cached);
-          await writeFile(join(stageSubdir, `${filename}.sha1`), `${expected}\n`);
-          return { bytes: cached.length, data: cached, cacheHit: true };
-        }
-      }
+  const cached = await withCacheLock(`${cacheFile}.lock`, () => verified((ext, max) => readCacheFile(`${cacheFile}${ext}`, max)), signal);
+  if (cached === 'too_large') throw new DepPrefetchFailed('size_limit');
+  if (cached) {
+    accept(cached.data);
+    return stage(cached, true);
+  }
+  if (seed) {
+    const seeded = await verified((ext, max) => readSeed(seed, join('maven', relDir, `${filename}${ext}`), max));
+    if (seeded === 'too_large') throw new DepPrefetchFailed('size_limit');
+    if (seeded) {
+      accept(seeded.data);
+      await publishArtifact(cacheFile, seeded, signal);
+      return stage(seeded, true);
     }
   }
 
+  const fetchBytes = (url: string, maxBytes: number) => meteredFetch(params.fetchFn, url, { allowlist, maxBytes, ...(signal ? { signal } : {}) }, meter, OVER_BYTES);
   const baseUrl = mavenArtifactUrl(params.groupId, params.artifactId, params.version, params.ext, params.classifier);
+  /** 取消與超額不是「這個校驗檔不存在」，不可改試下一種。 */
+  const rethrowFinal = (error: unknown) => {
+    if (signal?.aborted) throw new DepPrefetchFailed('cancelled');
+    if (error instanceof DepPrefetchFailed && error.reason === OVER_BYTES) throw error;
+  };
   let algo: 'sha256' | 'sha1' = 'sha256';
   let expectedHex = '';
   try {
-    const raw = Buffer.from(await params.fetchFn(`${baseUrl}.sha256`, { allowlist, maxBytes: 1024 })).toString('utf8').trim();
+    const raw = Buffer.from(await fetchBytes(`${baseUrl}.sha256`, 1024)).toString('utf8').trim();
     const token = raw.split(/\s+/)[0]?.toLowerCase() ?? '';
     if (!/^[0-9a-f]{64}$/.test(token)) throw new DepPrefetchFailed('bad_checksum');
     expectedHex = token;
-  } catch {
+  } catch (error) {
+    rethrowFinal(error);
     algo = 'sha1';
     let raw = '';
     try {
-      raw = Buffer.from(await params.fetchFn(`${baseUrl}.sha1`, { allowlist, maxBytes: 1024 })).toString('utf8').trim();
-    } catch {
+      raw = Buffer.from(await fetchBytes(`${baseUrl}.sha1`, 1024)).toString('utf8').trim();
+    } catch (sha1Error) {
+      rethrowFinal(sha1Error);
       throw new DepPrefetchFailed('checksum_missing');
     }
     const token = raw.split(/\s+/)[0]?.toLowerCase() ?? '';
@@ -76,15 +129,14 @@ async function fetchVerifiedMavenFile(params: {
     expectedHex = token;
   }
 
-  const data = await params.fetchFn(baseUrl, { allowlist, maxBytes: DEP_CAPS.mavenArtifactBytes });
+  const data = Buffer.from(await fetchBytes(baseUrl, DEP_CAPS.mavenArtifactBytes));
+  if (data.length > DEP_CAPS.mavenArtifactBytes) throw new DepPrefetchFailed('size_limit');
   const actualHex = algo === 'sha256' ? sha256Hex(data) : sha1Hex(data);
   if (actualHex !== expectedHex) throw new DepPrefetchFailed('checksum_mismatch');
 
-  await writeFile(cacheFile, data);
-  await writeFile(`${cacheFile}.${algo}`, `${expectedHex}\n`);
-  await writeFile(join(stageSubdir, filename), data);
-  await writeFile(join(stageSubdir, `${filename}.${algo}`), `${expectedHex}\n`);
-  return { bytes: data.length, data, cacheHit: false };
+  const artifact = { data, algo, hex: expectedHex };
+  await publishArtifact(cacheFile, artifact, signal);
+  return stage(artifact, false);
 }
 
 interface EffectivePom {
@@ -97,9 +149,15 @@ export async function prefetchMaven(params: {
   poms: FoundMaterialFile[];
   skippedScan: number;
   cacheDir: string;
+  /** 已解析的唯讀預熱根目錄。 */
+  seed?: string;
   stateDir: string;
-  fetchFn: (url: string, opts: { allowlist: ReadonlySet<string>; maxBytes: number }) => Promise<Uint8Array>;
+  /** 本題上限；省略即全部上限。 */
+  limits?: { mavenArtifacts: number; mavenTotalBytes: number };
+  signal?: AbortSignal;
+  fetchFn: FetchFn;
 }): Promise<{ summary: MavenPrefetchSummary; mounts: Mount[] }> {
+  const limits = params.limits ?? DEP_CAPS, meter = new ByteMeter(limits.mavenTotalBytes);
   const summary: MavenPrefetchSummary = {
     result: 'skipped',
     pomFiles: [],
@@ -141,11 +199,12 @@ export async function prefetchMaven(params: {
   const stageBinary = async (groupId: string, artifactId: string, version: string, ext: string, classifier?: string) => {
     const key = `${groupId}:${artifactId}:${version}:${ext}:${classifier ?? ''}`;
     if (stagedCoords.has(key)) return;
-    if (summary.artifacts >= DEP_CAPS.mavenArtifacts) throw new DepPrefetchFailed('maven_artifact_limit');
+    if (summary.artifacts >= limits.mavenArtifacts) throw new DepPrefetchFailed('maven_artifact_limit');
+    if (params.signal?.aborted) throw new DepPrefetchFailed('cancelled');
     const fetched = await fetchVerifiedMavenFile({
-      groupId, artifactId, version, ext, classifier, cacheDir: params.cacheDir, stageDir: mavenRepoDir, fetchFn: params.fetchFn
+      groupId, artifactId, version, ext, classifier, cacheDir: params.cacheDir, ...(params.seed ? { seed: params.seed } : {}),
+      stageDir: mavenRepoDir, meter, ...(params.signal ? { signal: params.signal } : {}), fetchFn: params.fetchFn
     });
-    if (summary.bytes + fetched.bytes > DEP_CAPS.mavenTotalBytes) throw new DepPrefetchFailed('maven_byte_limit');
     stagedCoords.add(key);
     summary.artifacts++;
     summary.bytes += fetched.bytes;
@@ -161,9 +220,9 @@ export async function prefetchMaven(params: {
     if (mem) return mem;
     const raw = await stageBinary(groupId, artifactId, version, 'pom');
     if (!raw) {
-      // Already staged earlier
-      const cachePom = join(params.cacheDir, 'maven', mavenRelDir(groupId, artifactId, version), `${artifactId}-${version}.pom`);
-      const parsed = parsePomXml(await readFile(cachePom, 'utf8'));
+      // 本題 stage 已有它；不回頭讀快取（快取內容可能已被其他寫入者更新）。
+      const stagedPom = join(mavenRepoDir, mavenRelDir(groupId, artifactId, version), `${artifactId}-${version}.pom`);
+      const parsed = parsePomXml(await readFile(stagedPom, 'utf8'));
       remotePomCache.set(key, parsed);
       return parsed;
     }
@@ -305,7 +364,7 @@ export async function prefetchMaven(params: {
     await rm(mavenRepoDir, { recursive: true, force: true });
     await rm(settingsPath, { force: true });
     summary.result = 'failed';
-    summary.reason = err instanceof DepPrefetchFailed ? err.reason : 'maven_error';
+    summary.reason = params.signal?.aborted ? 'cancelled' : err instanceof DepPrefetchFailed ? err.reason : 'maven_error';
     return { summary, mounts: [] };
   }
 }

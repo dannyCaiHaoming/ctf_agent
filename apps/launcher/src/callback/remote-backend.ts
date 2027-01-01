@@ -5,8 +5,8 @@ import { isBlockedPublicOastHost } from '../profile.js';
 import { capHeaders } from '../preview.js';
 import { capUtf8 } from './redact.js';
 import {
-  CallbackRefused, CLOSE_GRACE_MS, MAX_EVENT_BYTES, MAX_HEADERS_BYTES, MAX_PATH_BYTES, MAX_POLL_WAIT_MS, type CallbackBackend, type HttpStaticResponse,
-  type HttpStaticRoute, type RawCallbackEvent, type TcpFraming
+  CallbackCreateFailure, CallbackRefused, CLOSE_GRACE_MS, MAX_EVENT_BYTES, MAX_HEADERS_BYTES, MAX_PATH_BYTES, MAX_POLL_WAIT_MS, type CallbackBackend,
+  type CallbackCloseResult, type HttpStaticResponse, type HttpStaticRoute, type RawCallbackEvent, type TcpFraming
 } from './types.js';
 
 const REMOTE_TIMEOUT_MS = 5000;
@@ -41,9 +41,11 @@ export class RemoteHttpOastBackend implements CallbackBackend {
 
   async createChannel(input: { run: string; challengeId: string; sessionID: string; protocol: 'http' | 'tcp'; label?: string; responses?: Buffer[]; tcpFraming?: TcpFraming; httpResponse?: HttpStaticResponse; httpRoutes?: HttpStaticRoute[] }): Promise<{ token: string; url?: string; host: string; port: number }> {
     // Static responses are a local-listener capability only: refused before any request leaves the host.
-    if (input.httpResponse !== undefined || input.httpRoutes !== undefined) throw new CallbackRefused('callback backend');
-    if (input.tcpFraming !== undefined) throw new CallbackRefused('argument');
-    if (input.responses) throw new CallbackRefused('callback backend');
+    if (input.httpResponse !== undefined || input.httpRoutes !== undefined) throw new CallbackCreateFailure('callback backend', 'not_created');
+    if (input.tcpFraming !== undefined) throw new CallbackCreateFailure('argument', 'not_created');
+    if (input.responses) throw new CallbackCreateFailure('callback backend', 'not_created');
+    // Once the POST is in flight, any failure may have happened after the endpoint created the channel.
+    const unknown = () => new CallbackCreateFailure('callback backend', 'unknown');
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}/channels`, {
@@ -60,18 +62,18 @@ export class RemoteHttpOastBackend implements CallbackBackend {
         signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS)
       });
     } catch {
-      throw new CallbackRefused('callback backend');
+      throw unknown();
     }
-    if (!response.ok) throw new CallbackRefused('callback backend');
+    if (!response.ok) throw unknown();
     let payload: unknown;
-    try { payload = await response.json(); } catch { throw new CallbackRefused('callback backend'); }
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new CallbackRefused('callback backend');
+    try { payload = await response.json(); } catch { throw unknown(); }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw unknown();
     const data = payload as Record<string, unknown>;
     if (typeof data.id !== 'string' || !data.id || typeof data.host !== 'string' || !data.host ||
       typeof data.port !== 'number' || !Number.isInteger(data.port) || data.port < 1 || data.port > 65535) {
-      throw new CallbackRefused('callback backend');
+      throw unknown();
     }
-    if (data.url !== undefined && typeof data.url !== 'string') throw new CallbackRefused('callback backend');
+    if (data.url !== undefined && typeof data.url !== 'string') throw unknown();
     this.openTokens.add(data.id);
     return { token: data.id, ...(data.url ? { url: data.url } : {}), host: data.host, port: data.port };
   }
@@ -153,16 +155,18 @@ export class RemoteHttpOastBackend implements CallbackBackend {
     };
   }
 
-  async closeAll(): Promise<{ cleanupUnknown: boolean }> {
+  /** A token counts as closed only when its own DELETE was confirmed; anything still tracked leaves the cleanup unknown. */
+  async closeAll(): Promise<CallbackCloseResult> {
     const tokens = [...this.openTokens];
     if (!tokens.length) return { cleanupUnknown: false };
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const done = await Promise.race([
-        Promise.allSettled(tokens.map(t => this.closeChannel(t))).then(() => true),
-        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), CLOSE_GRACE_MS); })
+      await Promise.race([
+        Promise.allSettled(tokens.map(t => this.closeChannel(t))),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, CLOSE_GRACE_MS); })
       ]);
-      return { cleanupUnknown: !done };
+      if (!this.openTokens.size) return { cleanupUnknown: false };
+      return { cleanupUnknown: true, confirmedClosedTokens: tokens.filter(t => !this.openTokens.has(t)) };
     } finally {
       clearTimeout(timer);
     }

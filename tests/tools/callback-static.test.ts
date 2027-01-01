@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { request as httpRequest } from 'node:http';
-import { connect, type AddressInfo } from 'node:net';
+import { connect, createServer, Server, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { CallbackManager } from '../../apps/launcher/src/callback-tools.js';
 import { LocalPassiveCallbackBackend, type CallbackListenGate } from '../../apps/launcher/src/callback/local-backend.js';
@@ -521,5 +521,30 @@ describe('V8-1A http_routes: matching and serving', () => {
     for (const path of ['/a', '/b']) expect(await get(`${ch.url}${path}`)).toMatchObject({ status: 404, body: '' });
     await manager.closeAll();
     expect(manager.snapshot().channels[0]).toMatchObject({ open: false, staticServes: MAX_STATIC_HTTP_SERVES_PER_CHANNEL, totalEvents: 55 });
+  });
+});
+
+describe('固定埠交接', () => {
+  it.each(['http', 'tcp'] as const)('%s 監聽器確實關閉前，固定埠一直記為持有', async protocol => {
+    const probe = createServer();
+    await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
+    const { port } = probe.address() as AddressInfo;
+    await new Promise(resolve => probe.close(resolve));
+    const backend = new LocalPassiveCallbackBackend({ bindHost: '127.0.0.1', advertiseHost: '127.0.0.1', ...(protocol === 'http' ? { httpPort: port } : { tcpPort: port }) });
+    temp.register(async () => { await backend.closeAll(); });
+    expect((await backend.createChannel({ protocol })).port).toBe(port);
+    expect(backend.heldFixedPorts()).toEqual({ http: protocol === 'http', tcp: protocol === 'tcp' });
+    const close = Server.prototype.close;
+    vi.spyOn(Server.prototype, 'close').mockImplementation(function (this: Server, callback?: (error?: Error) => void) {
+      if ((this.address() as AddressInfo | null)?.port !== port) return close.call(this, callback);
+      setTimeout(() => close.call(this, callback), 300);
+      return this;
+    });
+    const closing = backend.closeAll();
+    await sleep(100);
+    expect(backend.heldFixedPorts()[protocol]).toBe(true);
+    expect((await closing).cleanupUnknown).toBe(false);
+    expect(backend.heldFixedPorts()[protocol]).toBe(false);
+    expect(await portRefused(port)).toBe(true);
   });
 });

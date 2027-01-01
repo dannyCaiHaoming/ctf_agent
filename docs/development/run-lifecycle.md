@@ -2,18 +2,20 @@
 
 ## 控制流
 
-1. `launch.ts` 讀 profile，`prepare.ts` 固定材料、檢查部署護欄與可達性、載入提示、預取依賴。任何一項不符就拒絕啟動，原因寫入 `evidence/run-prep-rejection.json`。
-2. 開始計時，寫 `run.start`。各題並行，每題由 `solve.ts` 開一個求解會話（lead）；啟用分支且 `solverBranchAutoStart` 時，同時在背景派出通用調查分支，lead 不等它們。
+一個 run 只解一題；多題由批次入口建立多個 run（見[單題與批次](#單題與批次)）。以下是一個 run 的流程。
+
+1. `launch.ts` 解析參數、讀 profile。`prepare.ts` 建立 run 目錄、固定所選那一題的材料、檢查部署護欄與可達性、載入提示、預取依賴。任何一項不符就拒絕啟動，原因寫入 `evidence/run-prep-rejection.json`。
+2. `run.ts` 開始計時、寫 `run.start`（`challenges` 只有一筆），`solve.ts` 開一個求解會話（lead）；啟用分支且 `solverBranchAutoStart` 時，同時在背景派出通用調查分支，lead 不等它們。
 3. `agent.ts` 建立 Pi 會話。工具迴圈、暫時性錯誤的重試與上下文壓縮都用 Pi 內建的；宿主只提供工具並訂閱事件。壓縮只有一處接手：solver 的摘要內容由 hook 提供（見[上下文壓縮](#上下文壓縮)）。
 4. 每次模型請求都經過 `model-stream.ts`：預算准入 → 記錄實際送出的主體 → 送出並計時 → 記錄輸出與用量。
 5. profile 啟用分支時，lead 可用 `ctf_solver_branch_run` 在背景派出分支；分支回報以訊息送給 lead（見[分支調查](#分支調查lead--branch)）。
 6. 求解者以 `ctf_package_publish` 固定候選。`ctf_verify_candidate` 會開一個獨立會話，它只看得到候選包，看不到求解者的推理；`ctf_completion_request` 把原始 bytes 交給裁判。
 7. 會話停下但題目未結束時，先送出尚未送達的分支回報；沒有回報時由 `maxContinuations` 限制續行次數（預設 2 次），不能再續行但分支仍在跑就等它們結束。解出、預算用完、逾時、使用者停止或模型錯誤都會結束。
-8. 收尾：停止 job、容器與 callback，寫出結果。清理失敗時狀態為 `failed`。
+8. 收尾：停止 job、容器、callback 與模型連線，寫出結果。清理無法確認或最終狀態檔寫不出去時狀態為 `failed`。
 
 run 狀態只有 `completed`、`deadline_exceeded`、`budget_exceeded`、`cancelled`、`failed`；題目結果只有 `solved`、`candidate_only`、`unknown`、`unsolved`。`completed` 只表示流程正常結束。
 
-步驟 2 之後到 `run()` 返回前，`progress.ts` 每 5 分鐘 best-effort 向 stderr 寫一行 `[progress]`：runId、已用／剩餘時間、模型呼叫、tokens、job 與每題的粗略狀態（`running`、題目結果或 `error`）。stdout 仍只輸出最終結果 JSON，進展行不進紀錄與狀態檔。`prepare` 階段與不滿 5 分鐘的 run 沒有進展行；預設 profile 的 `wallClockMs` 是 300000，最多在截止瞬間寫一行。stderr 為管道且讀端停滯時，在途寫入可能延後行程退出，但不阻塞 `run()` 返回、不影響結果；終端機輸出被暫停（如 Ctrl-S）時，寫入會同步阻塞整個行程（含 deadline 與逾時），直到恢復輸出。
+步驟 2 之後到 run 返回前，`progress.ts` 每 5 分鐘 best-effort 向 stderr 寫一行 `[progress]`：runId、已用／剩餘時間、模型呼叫、tokens、job 與本題的粗略狀態（`running`、題目結果或 `error`）。批次中每個 run 各寫各的行。stdout 仍只輸出最終結果 JSON，進展行不進紀錄與狀態檔。`prepare` 階段與不滿 5 分鐘的 run 沒有進展行；預設 profile 的 `wallClockMs` 是 300000，最多在截止瞬間寫一行。stderr 為管道且讀端停滯時，在途寫入可能延後行程退出，但不阻塞 run 返回、不影響結果；終端機輸出被暫停（如 Ctrl-S）時，寫入會同步阻塞整個行程（含 deadline 與逾時），直到恢復輸出。
 
 ## run 目錄
 
@@ -21,10 +23,41 @@ run 狀態只有 `completed`、`deadline_exceeded`、`budget_exceeded`、`cancel
 |---|---|
 | `trace.jsonl` | 依序的事件，一行一個 |
 | `blobs.jsonl` | 以雜湊去重的內容；事件中的 `{"$blob": "…"}` 指向這裡 |
-| `state/run.json` | 狀態、停止原因、用量、每題結果 |
+| `state/run.json` | 狀態、停止原因、用量、本題結果（`challenges` 陣列只有一筆） |
 | `state/jobs/` | 每個 job 的 stdout／stderr 原始 bytes（各最多 1 MiB） |
-| `evidence/` | 材料雜湊、提交紀錄、驗證紀錄、工具映像、callback |
+| `state/completion/` | 提交請求紀錄 |
+| `state/experience.jsonl` | `--experience isolated`（批次固定如此）時的經驗檔；單題預設用 `<runs root>/experience.jsonl` |
+| `state/prefetch/` | 批次中本題私有的 Cargo 與依賴快取 |
+| `evidence/` | 材料雜湊、提交紀錄、驗證紀錄、工具映像、callback；批次另有 `allocation.json`（每個 origin 的速率份額，不記網址） |
 | `workspace/<題目>/` | `materials/`、`work/`、`published/`、`callbacks/` |
+
+run 目錄以排他方式建立（`0700`）：已存在就拒絕（`run directory already exists`），空目錄也不接手。`batches` 是保留名稱，不能當 run id。
+
+## 單題與批次
+
+`launch()` 只解一題：清單有多題時要用 `--challenge <id>` 指定，否則拒絕。`launch.ts --batch`／`launchBatch()` 是唯一的批次入口，每題建立一個獨立 run，目錄如下：
+
+```text
+<runs root>/batches/<batch id>/
+  batch.json          結果索引：題目 → run 目錄、狀態、份額
+  runs/run_<uuid>/    與單題相同的 run 目錄
+```
+
+**准入與準備**（`batch.ts`）：profile、清單結構與唯一 ID、靜態分配（`allocation.ts`，見 [config](../../config/README.md#批次的靜態分配)）、部署模式、經驗設定與工具映像任一不符就整批拒絕，不開始任何題目。之後依清單順序逐題準備，一題失敗只記在那一題：材料或可達性拒絕記 `blocked`／`preparation_rejected`（證據在該 run 目錄），其他錯誤記 `failed`／`preparation_failed`，目錄衝突記 `directory_conflict`。
+
+**時間與波次**：全部題目準備完成或個別拒絕後才開始計時。第 `wave` 波的窗口固定是 `[t0 + wave×L, t0 + (wave+1)×L)`，前一波提早結束不會讓下一波提前或延長。開始時窗口已過記 `deadline_exceeded`／`deadline_before_start`。
+
+**跨波交接**：同一並發位置（slot）的下一題會重用的只有模型在途名額、paced HTTP 名額與本機固定 callback 埠。前一題收尾時沒能確認這些已釋放，或到本題窗口結束仍未收尾，本題記 `failed`／`slot_release_unconfirmed`，不開會話；其他 slot 不受影響。
+
+**截止准入**：模型請求（排隊前、取得名額後、送出前）、工具啟動、HTTP 與每個 redirect hop 都同步檢查本 run 的截止。先發現者停止本 run（`deadline`），不算 `budget_exceeded`，不重試也不退回預設摘要；尚未送出的模型請求撤銷預留。
+
+**停止**：每個 run 有自己的停止開關，第一個原因生效，不影響其他 run。批次的 `signal`（CLI 的 `SIGINT`／`SIGTERM`）取消全部；`challengeSignals[id]` 只取消一題。尚未開始求解的記 `cancelled`／`cancelled_before_start`，已開始的走一般的使用者停止，已完成的保留原結果。
+
+**清理**：job、容器、callback、模型連線逐項回收，一項失敗不跳過下一項。job 或容器未確認停止、callback 建立或關閉結果未知、模型請求未確認終止、HTTP 清理在 1 秒內未確認，都讓該 run 記 `failed`（`issue: cleanup_failed`）；未確認的在途名額不歸還。遠端 callback 建立回應非 2xx 或逾時屬於結果未知，單題也記 `failed`。
+
+**結果與狀態**：`state/run.json` 先寫暫存檔，寫完 `run.end`、關閉紀錄後才發布，不覆寫既有檔案；發布失敗時回傳 `failed`（`persistence_failed`）。狀態判定順序：清理、落盤或紀錄失敗 → `failed`；否則依停止原因（`deadline_exceeded`、`budget_exceeded`、`cancelled`、其他記 `failed`）；否則有問題或模型錯誤記 `failed`；否則 `completed`。`batch.json` 在全部題目結束後寫一次，寫不出去時批次回傳 `failed`（`batch_report_failed`），各 run 目錄保持原狀。批次狀態依序為：報告寫入失敗、整批取消（`cancelled`）、全部準備拒絕（`blocked`）、全部 `completed`、部分完成（`partial`）、其餘 `failed`。
+
+**判讀紀錄**：`scripts/trace.ts <run 目錄> stop` 只讀 trace：`status`、`usage`、`problems` 取自 `run.end`，`stopReason` 可回查 `run.stop`，題目結果取自 `challenge.end`。它不讀 `state/run.json`，看不到 `run.end` 之後的發布失敗。已開始求解的 run 以成功發布的 `state/run.json` 為最終狀態，並核對 `traceComplete`；狀態檔缺失時不能只憑 `stop` 認定正常完成。批次另核對 `batch.json` 的對應項目。
 
 ## 事件
 
@@ -101,7 +134,7 @@ run 狀態只有 `completed`、`deadline_exceeded`、`budget_exceeded`、`cancel
 
 ## 分支調查（lead + branch）
 
-profile 的 `solverMaxBranches > 0` 時，宿主開分支會話在背景與 lead 同時跑。lead 另有 `ctf_solver_branch_run`（1 到上限個具名分支，各帶假設、焦點、停止條件與參考 ref）：只做准入與派發，立即回 `{ batch, started }`，不等分支完成。分支沒有這個工具，不能再派分支。多題並行各自管理名額與回報佇列。
+profile 的 `solverMaxBranches > 0` 時，宿主開分支會話在背景與 lead 同時跑。lead 另有 `ctf_solver_branch_run`（1 到上限個具名分支，各帶假設、焦點、停止條件與參考 ref）：只做准入與派發，立即回 `{ batch, started }`，不等分支完成。分支沒有這個工具，不能再派分支。名額與回報佇列屬於本 run。
 
 - **名額**：在途分支會話數（自動與手動合計）加上本次要求數不得超過 `solverMaxBranches`，否則回 `branch_slots`（附 `active`、`requested`、`available`）；分支結束即空出名額。
 - **時間**：`leadConvergeMs = clamp(verifyReserve×25%, 10, 20 秒)`，回報截止 `reportBy = deadline - verifyReserve - leadConvergeMs`，早於 run deadline。距 `reportBy` 不足 10 秒回 `insufficient_time`。批次截止是 `min(現在 + timeout_ms（可省略，5–300 秒）, reportBy)`。
@@ -119,7 +152,7 @@ profile 的 `solverMaxBranches > 0` 時，宿主開分支會話在背景與 lead
 - **回報**：`ctf_branch_report` 只能登記一次。`evidence_refs` 只認本 run 本題已發布的 artifact ref（打包版本、job／resource 代號、虛構值都列入 `unverifiedRefs`）；ref 存在不代表支持該主張。登記後分支不再准入模型與工具呼叫：同批排在回報之前的呼叫（例如 publish）照常完成，排在之後的回 `denied: branch_closed`。`publishedRefs` 在會話結束後收集本分支發布的全部產物。完整的 `reportedRefs`（含路徑、大小、sha256、來源類別）與 `publishedRefs` 記在 `handoff.return` 的 `returned`；lead 收件只帶上面「回報送達」的有界投影。
 - **結果**：每分支一筆。有回報時 `status` 是回報值；否則依序為 `cancelled`、`timed_out`、`failed`、`no_report`，附最後一段非空模型文字（`lastText` ≤ 2,000 bytes，`reportSource: last_text`／`none`、`unstructured`）。
 - **回收**：每個分支結束就停 job、移除容器並釋放它的 job 記錄。即時回收最多等 5 秒，逾時或失敗記 `branch.cleanup_error`，容器由 run 結尾的 `removeAll` 再清一次。Docker 指令本身沒有單次逾時；逾時的回收仍在背景進行，容器確認移除前不釋放未回收的 job 記錄，這些記錄繼續占名額。每次驗證都開新的 verifier 會話，它的容器閒置到 run 結尾才移除，閒置容器數隨驗證次數增加。
-- **全域在途上限**：設定 `maxConcurrentModelRequests`，或啟用分支而省略時（`min(16, solverMaxBranches + 2)`），所有會話的模型請求 FIFO 排隊；排隊不計入請求逾時與 `latencyMs`（排隊中被中止也一樣，`queueWaitMs` 照記），中止就退隊。名額整個 run 共用，不隨題數增加，多題時一題的 lead 可能排在別題分支的請求之後。
+- **全域在途上限**：設定 `maxConcurrentModelRequests`，或啟用分支而省略時（`min(16, solverMaxBranches + 2)`），所有會話的模型請求 FIFO 排隊；排隊不計入請求逾時與 `latencyMs`（排隊中被中止也一樣，`queueWaitMs` 照記），中止就退隊。名額由本 run 的所有會話共用；批次中每個 run 只用自己的份額，不跨 run 排隊。
 
 **已知限制**：`--allow-host-jobs` 的 job 直接在宿主執行，沒有網路與檔案隔離，分支的 `readonly` HTTP 與私有 `work/` 只有容器模式（`--tool-image`）能保證。`readonly` 只限制 HTTP 方法，GET 仍可能有副作用。`shared` 模式下自動批次可能在 lead 讀任何材料之前就向授權目標送出非唯讀請求；要避免就用 `readonly` 或 `solverBranchAutoStart: false`。分支只有時間上限，跑得久時持續消耗共用預算；多個在途請求的輸出預留相加，token 上限小時可能提早以 `budget_exceeded` 停止。通用角度可能與 lead 的調查重複。分支占滿時，lead 的在途 job 會直接減少 verifier 可用的名額。多分支並行時容器數量與宿主記憶體用量隨分支數增加，閒置的 verifier 容器與尚未完成的回收還會再疊加。HTTP 擷取（每次回應最多 4 MiB）整題保留在宿主記憶體，`maxHttpHops` 調得很大前要先估算。背景分支目前只有一次十分鐘的真實模型曝光紀錄（背景首批、分支峰值四路、含 lead 五路、雙 probe 並行、舊分支子限移除）；模型主動補派、五分鐘條件下的驗收、解題效果與可信結果耗時是否改善都尚未證明。
 

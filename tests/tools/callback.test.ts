@@ -2,10 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdir, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CallbackManager } from '../../apps/launcher/src/callback-tools.js';
+import { launch } from '../../apps/launcher/src/launch.js';
+import { calledTools } from '../../fixtures/scripted-model.js';
 import { RemoteHttpOastBackend } from '../../apps/launcher/src/callback/remote-backend.js';
-import { CallbackRefused, MAX_CALLBACKS_CREATED_PER_SESSION, MAX_CALLBACKS_PER_SESSION, type CallbackBackend, type RawCallbackEvent } from '../../apps/launcher/src/callback/types.js';
+import { CallbackCreateFailure, CallbackRefused, MAX_CALLBACKS_CREATED_PER_SESSION, MAX_CALLBACKS_PER_SESSION, type CallbackBackend, type RawCallbackEvent } from '../../apps/launcher/src/callback/types.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
 import { listenHttp, localCallbackBackend, realTempDir } from '../helpers/net.js';
+import { batchFixture } from '../helpers/run.js';
 
 
 // Callback hardening and reclaim (V17-P3). Engineering hardening of the passive callback manager (synthetic data only, loopback
@@ -26,7 +29,8 @@ class FakeBackend implements CallbackBackend {
   events = new Map<string, RawCallbackEvent[]>();
   async createChannel() {
     if (this.createDelayMs) await new Promise(r => setTimeout(r, this.createDelayMs));
-    if (this.failCreate) throw new CallbackRefused('callback backend');
+    // 這個分支沒有產生任何通道：host 可證明未建立。
+    if (this.failCreate) throw new CallbackCreateFailure('callback backend', 'not_created');
     const token = `tok-${++this.created}`;
     this.events.set(token, []);
     return { token, url: `http://127.0.0.1:1/${token}`, host: '127.0.0.1', port: 1 };
@@ -250,6 +254,116 @@ describe('B: split active/cumulative callback quotas with reservations', () => {
     expect(snap.cleanupUnknown).toBe(true);
     expect(snap.channels).toHaveLength(1);
     expect(snap.channels[0]!.open).toBe(true);
+  });
+});
+
+describe('D: 子配額、結果未知的建立與未確認的關閉', () => {
+  const bind = { run: 'r', challengeId: 'c', sessionID: 's', callbacksDir: '/nonexistent/callbacks' };
+  const refusal = async (p: Promise<unknown>) => p.then(() => { throw new Error('expected a refusal'); }, (e: CallbackRefused) => ({ code: e.code, detail: e.detail }));
+
+  it('傳入子配額時 run 層級的 active 與累積上限用子配額，session 與 challenge 上限不放寬', async () => {
+    const manager = new CallbackManager({ config: allowed, backend: new FakeBackend(), runLimits: { active: 2, created: 3, connections: 2 } });
+    expect(manager.limits()).toEqual({ active: { session: 4, challenge: 8, run: 2 }, total: { session: 32, challenge: 64, run: 3 } });
+    const first = await manager.create(bind, {});
+    await manager.create(bind, {});
+    expect((await refusal(manager.create(bind, {}))).detail).toEqual({ scope: 'run', kind: 'active', count: 2, limit: 2 });
+    await manager.close(bind, { channel: first.channel });
+    await manager.create(bind, {});
+    await manager.close(bind, { channel: manager.snapshot().channels.find(c => c.open)!.channel });
+    expect((await refusal(manager.create(bind, {}))).detail).toEqual({ scope: 'run', kind: 'total', count: 3, limit: 3 });
+  });
+
+  it.each(['disconnect', 'invalid reply', 'server error', 'unclassified error'] as const)('%s：無法確認是否建立時占住名額、計入累積、標記回收未知，不虛構通道', async failure => {
+    let posts = 0;
+    let backend: CallbackBackend;
+    if (failure === 'unclassified error') {
+      backend = new FakeBackend();
+      vi.spyOn(backend, 'createChannel').mockImplementation(async () => { posts++; throw new Error('synthetic adapter bug'); });
+    } else {
+      const endpoint = await listenHttp(temp, (req, res) => {
+        posts++;
+        req.resume().on('end', () => {
+          if (failure === 'disconnect') return void req.socket.destroy();
+          res.statusCode = failure === 'server error' ? 500 : 200;
+          res.end('{"id":""}');
+        });
+      });
+      backend = new RemoteHttpOastBackend({ endpointUrl: endpoint.origin });
+    }
+    const manager = new CallbackManager({ config: allowed, backend, runLimits: { active: 2, created: 3, connections: 2 } });
+    for (let i = 0; i < 2; i++) await expect(manager.create(bind, {})).rejects.toThrow();
+    // 名額仍占著：第三次在呼叫後端前就拒絕。
+    expect((await refusal(manager.create(bind, {}))).detail).toEqual({ scope: 'run', kind: 'active', count: 2, limit: 2 });
+    expect(posts).toBe(2);
+    await manager.closeAll();
+    expect(manager.snapshot()).toMatchObject({ cleanupUnknown: true, unknownCreations: 2, channels: [] });
+  });
+
+  it('建立後立即取消並確認關閉：active 每次釋放、累積不退還，第 33 次在呼叫後端前拒絕', async () => {
+    const backend = new FakeBackend();
+    backend.createDelayMs = 1;
+    const manager = new CallbackManager({ config: allowed, backend });
+    for (let i = 0; i < MAX_CALLBACKS_CREATED_PER_SESSION; i++) {
+      const cancel = new AbortController(), pending = manager.create(bind, {}, cancel.signal);
+      cancel.abort();
+      await expect(pending).rejects.toMatchObject({ code: 'cancelled' });
+    }
+    expect(backend.closed).toHaveLength(32);
+    expect(manager.snapshot()).toMatchObject({ channels: [], cleanupUnknown: false });
+    expect((await refusal(manager.create(bind, {}))).detail).toEqual({ scope: 'session', kind: 'total', count: 32, limit: 32 });
+    expect(backend.created).toBe(32);
+  });
+
+  /** 自架端點替身：建立依序給 `remote-N`，`deletable` 之外的 DELETE 一律回 500。 */
+  async function endpoint(deletable: string[] = []) {
+    const deletes: string[] = [];
+    let created = 0;
+    const server = await listenHttp(temp, (req, res) => {
+      if (req.method === 'POST') return void res.end(JSON.stringify({ id: `remote-${++created}`, host: '127.0.0.1', port: 9 }));
+      deletes.push(req.url ?? '');
+      res.statusCode = deletable.some(id => req.url === `/channels/${id}`) ? 200 : 500;
+      res.end('{}');
+    });
+    return { origin: server.origin, deletes };
+  }
+  const remote = (endpointUrl: string) => ({ policy: 'allowed' as const, backend: 'remote-http-oast' as const, endpointUrl });
+
+  it.each([['全部失敗', [], [true, true]], ['一條成功', ['remote-1'], [false, true]]] as const)('遠端 DELETE %s：只有確認關閉的通道標為關閉，其餘維持開啟且回收未知', async (_label, deletable, open) => {
+    const { origin, deletes } = await endpoint([...deletable]);
+    const manager = new CallbackManager({ config: remote(origin) });
+    await manager.create(bind, {});
+    await manager.create(bind, {});
+    await manager.closeAll();
+    const snapshot = manager.snapshot();
+    expect(snapshot.cleanupUnknown).toBe(true);
+    expect(snapshot.channels.map(c => c.open)).toEqual(open);
+    expect(snapshot.channels.map(c => c.closedAt === null)).toEqual(open);
+    // 失敗的那些在收尾時由後端再試一次。
+    expect(deletes.filter(url => url === '/channels/remote-2')).toHaveLength(2);
+  });
+
+  it('遠端 DELETE 逾時：後端在寬限期後回報回收未知，token 仍受追蹤', async () => {
+    const server = await listenHttp(temp, (req, res) => {
+      if (req.method === 'POST') res.end(JSON.stringify({ id: 'remote-1', host: '127.0.0.1', port: 9 }));
+    });
+    const backend = new RemoteHttpOastBackend({ endpointUrl: server.origin });
+    await backend.createChannel({ run: 'r', challengeId: 'c', sessionID: 's', protocol: 'http' });
+    await expect(backend.closeAll()).resolves.toEqual({ cleanupUnknown: true, confirmedClosedTokens: [] });
+  }, 15_000);
+
+  it('遠端 DELETE 全部失敗時 run 記清理失敗、保存通道仍開啟的證據，不能完成', async () => {
+    const { origin } = await endpoint();
+    const fixture = await batchFixture(temp, {
+      ids: ['a'], profile: { deployment: { mode: 'local-docker', callback: remote(origin) } },
+      reply: request => calledTools(request).length ? { text: '停止' } : { toolCalls: [{ name: 'ctf_callback_create', arguments: { protocol: 'http' } }] }
+    });
+    const result = await launch({ ...fixture.options, experience: 'isolated', runId: 'remote' });
+    expect(result).toMatchObject({ code: 1, status: 'failed' });
+    const saved = JSON.parse(await readFile(join(result.runDir!, 'evidence/callbacks.json'), 'utf8')) as { cleanupUnknown: boolean; channels: Array<{ open: boolean; closedAt: string | null }> };
+    expect(saved.cleanupUnknown).toBe(true);
+    expect(saved.channels.map(c => [c.open, c.closedAt])).toEqual([[true, null]]);
+    const state = JSON.parse(await readFile(join(result.runDir!, 'state/run.json'), 'utf8')) as { problems: string[] };
+    expect(state.problems).toContain('callback cleanup: release not confirmed');
   });
 });
 

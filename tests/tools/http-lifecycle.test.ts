@@ -3,19 +3,23 @@ import { createServer, type Server } from 'node:http';
 import { createServer as createTcpServer, type Server as TcpServer, type Socket } from 'node:net';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { launch } from '../../apps/launcher/src/launch.js';
+import { calledTools } from '../../fixtures/scripted-model.js';
+import { RunView } from '../../scripts/trace.js';
 import { CookieJar, createHttpTools, HttpRefused, parseBodyPacing, MAX_BODY_PACING_CHUNK_BYTES, MAX_BODY_PACING_CHUNKS, MAX_BODY_PACING_DURATION_MS, MAX_BODY_PACING_INTERVAL_MS, MIN_BODY_PACING_CHUNK_BYTES, MIN_BODY_PACING_INTERVAL_MS } from '../../apps/launcher/src/http-tools.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
-import { listenOn } from '../helpers/net.js';
+import { listenHttp, listenOn } from '../helpers/net.js';
+import { batchFixture } from '../helpers/run.js';
 import { deferred, sleep } from '../helpers/async-utils.js';
 
 
 // Two pass-through fault seams, each inert until one case sets it and reset after every case (V17 §4 mock scope):
 // http-lifecycle replaces only the filesystem wait of `writeFile`; V12-1 scripts `http.request` for backpressure cases.
-const fileBoundary = vi.hoisted(() => ({ wait: undefined as undefined | (() => Promise<void>) }));
+const fileBoundary = vi.hoisted(() => ({ wait: undefined as undefined | ((path: string) => Promise<void> | undefined) }));
 vi.mock('node:fs/promises', async original => {
   const actual = await original<typeof import('node:fs/promises')>();
   return { ...actual, writeFile: async (...args: Parameters<typeof actual.writeFile>) => {
-    if (fileBoundary.wait) await fileBoundary.wait();
+    if (fileBoundary.wait) await fileBoundary.wait(String(args[0]));
     return actual.writeFile(...args);
   } };
 });
@@ -227,6 +231,37 @@ describe('G-V4 trusted HTTP lifecycle boundary', () => {
       .toEqual({ result: 'cleanup_unknown', settledBeforeRelease: true, reserved: 1, records: 1, files: [] });
   });
 
+});
+
+// 宿主端的名額帳在 `tools.ts`：這裡經由真實 run 驗證，不靠上面的測試替身保留名額。
+describe('真實工具接線的 cleanup_unknown', () => {
+  it.each(['general', 'paced'] as const)('%s 請求回收未確認時名額留在本題，下一個同類請求被拒，run 記清理失敗', async kind => {
+    let hits = 0;
+    const server = await listenHttp(temp, (_q, res) => { hits++; res.end('ok'); });
+    const stuck = deferred();
+    temp.register(() => stuck.resolve());
+    fileBoundary.wait = path => path.includes('/http/') ? stuck.promise : undefined;
+    const held = kind === 'general' ? 8 : 1;
+    const request = (i: number) => ({ name: 'ctf_http_request', id: `r${i}`, arguments: {
+      url: `${server.origin}/in`, timeout_ms: 300,
+      ...(kind === 'paced' ? { method: 'POST', body: 'x'.repeat(64), body_pacing: { chunk_bytes: 32, interval_ms: 100 } } : {})
+    } });
+    const fixture = await batchFixture(temp, {
+      ids: ['a'], profile: { deployment: { mode: 'local-docker' } }, budget: { allowHttpBodyPacing: true },
+      entry: () => ({ target: { protocol: 'http', url: `${server.origin}/` } }),
+      reply: request_ => {
+        const done = calledTools(request_).length;
+        if (!done) return { toolCalls: Array.from({ length: held }, (_, i) => request(i)) };
+        return done === held ? { toolCalls: [request(held)] } : { text: '停止' };
+      }
+    });
+    const result = await launch({ ...fixture.options, experience: 'isolated', runId: 'held' });
+    expect(result).toMatchObject({ code: 1, status: 'failed' });
+    const view = RunView.open(result.runDir!);
+    expect(String((view.tool(`r${held}`).delivered as { content: unknown }).content)).toContain(kind === 'general' ? 'denied: http limit' : 'denied: http body pacing concurrency');
+    expect(view.stop().problems).toContain(`http cleanup: ${held} request(s) not confirmed closed`);
+    expect(hits).toBe(held);
+  }, 30_000);
 });
 
 // ---------------------------------------------------------------- r26 http.batch
