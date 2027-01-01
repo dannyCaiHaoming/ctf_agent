@@ -4,6 +4,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
+import type { HostEnvironment } from './host-env.js';
 
 /** Bytes per `job.read` page; well below the tool result limit in agent.ts. */
 export const JOB_PAGE_BYTES = 32768;
@@ -120,6 +121,8 @@ export interface JobContainers {
   /** The image's fixed PATH; the host PATH is never passed into the container. */
   path: string;
   docker?: string;
+  /** 宿主環境 adapter；提供平台參數、容器路徑對應與行程終止方式。 */
+  readonly hostEnv?: HostEnvironment;
   /** Whitelisted extra container-only environment variables (e.g. CTF_DEPS). */
   extraEnv?: Readonly<Record<string, string>>;
   /** 移除單一會話的容器；無法確認移除時必須拋錯。 */
@@ -167,9 +170,10 @@ export class ToolContainers implements JobContainers {
   readonly path: string;
   readonly docker: string;
   readonly extraEnv?: Readonly<Record<string, string>>;
+  readonly hostEnv?: HostEnvironment;
   private readonly started = new Map<string, Promise<string>>();
   private readonly limitArgs: string[];
-  constructor(private readonly options: { image: string; prefix: string; network?: string; user?: string; path?: string; docker?: string;
+  constructor(private readonly options: { image: string; prefix: string; network?: string; user?: string; path?: string; docker?: string; hostEnv?: HostEnvironment;
     /** Extra read-only mounts shared by every session container, e.g. prefetched crates/deps. */
     mounts?: ReadonlyArray<{ source: string; target: string }>;
     /** Extra environment variables passed only in container mode after whitelist filtering. */
@@ -177,7 +181,8 @@ export class ToolContainers implements JobContainers {
     /** Overrides for DEFAULT_CONTAINER_LIMITS; the caps themselves are always applied. */
     limits?: Partial<ContainerLimits> }) {
     this.path = options.path ?? TOOL_IMAGE_PATH;
-    this.docker = options.docker ?? 'docker';
+    this.hostEnv = options.hostEnv;
+    this.docker = options.docker ?? options.hostEnv?.docker ?? 'docker';
     this.extraEnv = options.extraEnv;
     this.limitArgs = containerLimitArgs(options.limits);
   }
@@ -241,13 +246,18 @@ export class ToolContainers implements JobContainers {
   }
 
   private start(b: JobBinding): Promise<string> {
-    const name = this.containerName(b.sessionId);
-    const user = this.options.user ?? `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`;
-    const args = ['run', '-d', '--init', '--name', name, '--network', this.options.network ?? 'none', '--user', user,
-      '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', ...this.limitArgs, '-v', `${b.workDir}:${b.workDir}`,
-      '-v', `${b.materialsDir}:${b.materialsDir}:ro`, '-v', `${b.publishedDir}:${b.publishedDir}:ro`,
-      ...(b.callbacksDir ? ['-v', `${b.callbacksDir}:${b.callbacksDir}:ro`] : []),
-      ...(this.options.mounts ?? []).flatMap(m => ['-v', `${m.source}:${m.target}:ro`]), this.options.image, 'sleep', 'infinity'];
+    const name = this.containerName(b.sessionId), env = this.hostEnv;
+    const user = this.options.user ?? env?.containerUser ?? `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`;
+    const mount = (source: string, target: string, readOnly = false) => env ? env.mountArgs(source, target, readOnly) : ['-v', `${source}:${target}${readOnly ? ':ro' : ''}`];
+    const workDir = env?.containerPath(b.workDir) ?? b.workDir;
+    const materialsDir = env?.containerPath(b.materialsDir) ?? b.materialsDir;
+    const publishedDir = env?.containerPath(b.publishedDir) ?? b.publishedDir;
+    const callbacksDir = b.callbacksDir ? env?.containerPath(b.callbacksDir) ?? b.callbacksDir : undefined;
+    const args = ['run', '-d', ...(env?.containerPlatformArgs() ?? []), '--init', '--name', name, '--network', this.options.network ?? 'none',
+      ...(user ? ['--user', user] : []), '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', ...this.limitArgs,
+      ...mount(b.workDir, workDir), ...mount(b.materialsDir, materialsDir, true), ...mount(b.publishedDir, publishedDir, true),
+      ...(b.callbacksDir && callbacksDir ? mount(b.callbacksDir, callbacksDir, true) : []),
+      ...(this.options.mounts ?? []).flatMap(m => mount(m.source, m.target, true)), this.options.image, 'sleep', 'infinity'];
     return new Promise((resolve, reject) => execFile(this.docker, args, error => error ? reject(new JobRefused('tool container')) : resolve(name)));
   }
 }
@@ -292,7 +302,7 @@ export class JobManager {
   private readonly jobs = new Map<string, Job>();
   private readonly pathEnv: string;
 
-  constructor(private readonly options: { jobsRoot: string; pathEnv?: string; containers?: JobContainers }) {
+  constructor(private readonly options: { jobsRoot: string; pathEnv?: string; containers?: JobContainers; hostEnv?: HostEnvironment }) {
     this.pathEnv = options.pathEnv ?? process.env.PATH ?? '/usr/bin:/bin';
   }
 
@@ -310,6 +320,7 @@ export class JobManager {
     if (!isDirectory(binding.workDir)) throw new JobRefused('workdir');
     // Await the container before the capacity check, so the check and the registration below stay synchronous.
     const container = await this.options.containers?.container(binding);
+    if (!container && this.options.hostEnv && !this.options.hostEnv.supportsHostJobs) throw new JobRefused('host jobs');
     operation?.signal.throwIfAborted();
     this.assertCapacity(binding);
     operation?.beforeStart?.();
@@ -322,7 +333,7 @@ export class JobManager {
     try { stderr = openStream(join(dir, 'stderr.bin')); } catch (error) { closeStream(stdout); throw error; }
     let child: ChildProcess;
     try { child = container
-      ? spawn(this.docker, ['exec', '-w', binding.workDir, container, '/usr/bin/env', '-i',
+      ? spawn(this.docker, ['exec', '-w', this.containerPath(binding.workDir), container, '/usr/bin/env', '-i',
           ...Object.entries(this.childEnv(binding, this.options.containers!)).map(([k, v]) => `${k}=${v}`),
           '/bin/sh', '-c', CONTAINER_PROLOGUE, id, ...argv], { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
       : spawn(argv[0]!, argv.slice(1), {
@@ -375,6 +386,7 @@ export class JobManager {
     const waitMs = boundedInt(args.wait_ms, DEFAULT_WAIT_MS, 0, MAX_WAIT_MS, 'wait');
     if (!isDirectory(binding.workDir)) throw new JobRefused('workdir');
     const container = await this.options.containers?.container(binding);
+    if (!container && this.options.hostEnv && !this.options.hostEnv.supportsHostJobs) throw new JobRefused('host jobs');
     operation?.signal.throwIfAborted();
     this.assertCapacity(binding);
     operation?.beforeStart?.();
@@ -434,7 +446,7 @@ export class JobManager {
     operation?.signal.addEventListener('abort', onAbort, { once: true });
 
     const childFor =(probe: JobProbeSpec, key: string) => container
-      ? spawn(this.docker, ['exec', '-w', binding.workDir, container, '/usr/bin/env', '-i',
+      ? spawn(this.docker, ['exec', '-w', this.containerPath(binding.workDir), container, '/usr/bin/env', '-i',
           ...Object.entries(this.childEnv(binding, this.options.containers!)).map(([k, v]) => `${k}=${v}`),
           '/bin/sh', '-c', CONTAINER_PROLOGUE, key, ...probe.argv], { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
       : spawn(probe.argv[0]!, probe.argv.slice(1), { cwd: binding.workDir, env: this.childEnv(binding), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
@@ -714,15 +726,21 @@ export class JobManager {
 
   /** Whitelist only: no provider, RPC or platform credential is ever passed to a job. */
   private childEnv(binding: JobBinding, containers?: JobContainers): Record<string, string> {
+    const hostEnv = containers?.hostEnv ?? this.options.hostEnv;
+    const containerPath = (path: string) => hostEnv?.containerPath(path) ?? path;
+    const workDir = containers ? containerPath(binding.workDir) : binding.workDir;
+    const materialsDir = containers ? containerPath(binding.materialsDir) : binding.materialsDir;
+    const publishedDir = containers ? containerPath(binding.publishedDir) : binding.publishedDir;
+    const callbacksDir = binding.callbacksDir ? (containers ? containerPath(binding.callbacksDir) : binding.callbacksDir) : undefined;
     const env: Record<string, string> = {
       PATH: containers?.path ?? this.pathEnv,
-      HOME: binding.workDir,
-      TMPDIR: binding.workDir,
+      HOME: workDir,
+      TMPDIR: workDir,
       LANG: 'C.UTF-8',
-      CTF_WORK: binding.workDir,
-      CTF_MATERIALS: binding.materialsDir,
-      CTF_PUBLISHED: binding.publishedDir,
-      ...(binding.callbacksDir ? { CTF_CALLBACKS: binding.callbacksDir } : {})
+      CTF_WORK: workDir,
+      CTF_MATERIALS: materialsDir,
+      CTF_PUBLISHED: publishedDir,
+      ...(callbacksDir ? { CTF_CALLBACKS: callbacksDir } : {})
     };
     if (containers?.extraEnv) {
       for (const [key, value] of Object.entries(containers.extraEnv)) {
@@ -757,14 +775,26 @@ export class JobManager {
     if (!job.child) return;
     if (job.container) return this.killContainerGroup(job, job.container);
     const pid = job.child.pid!;
-    signalGroup(pid, 'SIGTERM');
-    const escalate = setTimeout(() => signalGroup(pid, 'SIGKILL'), JOB_KILL_GRACE_MS);
-    const gone = await waitFor(() => !groupAlive(pid), JOB_KILL_GRACE_MS + 1000);
+    this.signalGroup(pid, 'SIGTERM');
+    const escalate = setTimeout(() => this.signalGroup(pid, 'SIGKILL'), JOB_KILL_GRACE_MS);
+    const gone = await waitFor(() => !this.groupAlive(pid), JOB_KILL_GRACE_MS + 1000);
     clearTimeout(escalate);
     job.reapIncomplete = !gone;
   }
 
-  private get docker() { return this.options.containers?.docker ?? 'docker'; }
+  private get docker() { return this.options.containers?.docker ?? this.options.hostEnv?.docker ?? 'docker'; }
+
+  private signalGroup(pid: number, signal: NodeJS.Signals) {
+    if (this.options.hostEnv) this.options.hostEnv.signalGroup(pid, signal); else signalGroup(pid, signal);
+  }
+
+  private groupAlive(pid: number) {
+    return this.options.hostEnv ? this.options.hostEnv.groupAlive(pid) : groupAlive(pid);
+  }
+
+  private containerPath(path: string) {
+    return (this.options.containers?.hostEnv ?? this.options.hostEnv)?.containerPath(path) ?? path;
+  }
 
   /** Same escalation inside the container; the local `docker exec` client ending is not taken as the group ending. */
   private async killContainerGroup(job: Job, container: string) {
@@ -785,7 +815,7 @@ export class JobManager {
       if (!escalated && Date.now() >= deadline - 1000) { escalated = true; await signal('KILL'); }
       await delay(100);
     }
-    if (job.child) signalGroup(job.child.pid!, 'SIGTERM'); // the local client, once nothing it waits for remains
+    if (job.child) this.signalGroup(job.child.pid!, 'SIGTERM'); // the local client, once nothing it waits for remains
     if (job.state === 'exited' && job.exitCode === 127 && await inContainer(`[ -f ${pidFile}.missing ]`) === 0) {
       job.state = 'failed_to_start';
       job.exitCode = null;
@@ -797,9 +827,9 @@ export class JobManager {
   private async killHostProbe(child: ChildProcess): Promise<boolean> {
     if (child.pid === undefined) return false;
     const pid = child.pid;
-    signalGroup(pid, 'SIGTERM');
-    const escalate = setTimeout(() => signalGroup(pid, 'SIGKILL'), JOB_KILL_GRACE_MS);
-    const gone = await waitFor(() => !groupAlive(pid), JOB_KILL_GRACE_MS + 1000);
+    this.signalGroup(pid, 'SIGTERM');
+    const escalate = setTimeout(() => this.signalGroup(pid, 'SIGKILL'), JOB_KILL_GRACE_MS);
+    const gone = await waitFor(() => !this.groupAlive(pid), JOB_KILL_GRACE_MS + 1000);
     clearTimeout(escalate);
     return !gone;
   }
@@ -829,7 +859,7 @@ export class JobManager {
         await delay(100);
       }
     }
-    if (child.pid !== undefined) signalGroup(child.pid, 'SIGTERM');
+    if (child.pid !== undefined) this.signalGroup(child.pid, 'SIGTERM');
     const missing = checkMissing && await inContainer(`[ -f ${pidFile}.missing ]`) === 0;
     await inContainer(`rm -f ${pidFile} ${pidFile}.missing`);
     return { incomplete, missing };

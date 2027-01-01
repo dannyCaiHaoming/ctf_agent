@@ -48,6 +48,20 @@ npx tsx apps/launcher/src/launch.ts --profile <release-profile.json> --tool-imag
 - run 資料預設放在 `~/.ctf-agent/runs/<run id>/`，不能放在倉庫裡。目錄已存在（即使是空的）就拒絕啟動。
 - 退出碼：`0` 流程正常結束（不代表解出）；`1` 失敗、逾時、超額或取消；`2` 設定或準備拒絕。
 
+### 宿主環境
+
+以 `--host-env <profile>` 或環境變數 `CTF_HOST_ENV` 選擇宿主環境；省略時 `auto` 依 `process.platform` 決定（darwin→`mac-docker`、linux→`linux-docker`、win32→`windows-native`）。`windows-cage` 是 Windows+cage 內 Linux 環境的 profile（等價 POSIX/Linux 規則），與 `linux-docker` 只差名稱。
+
+| profile | 適用環境 | 容器平台參數 | 路徑與 host job |
+|---|---|---|---|
+| `mac-docker` | macOS + Docker Desktop | 不指定（Docker Desktop 依本地映像架構原生或模擬執行） | POSIX；支援 host job |
+| `linux-docker`／`windows-cage` | Linux（含 Windows+cage） | 不指定 | POSIX；支援 host job |
+| `windows-native` | Windows 原生 + Docker Desktop | 不指定 | 宿主路徑映射到容器 `/ctf-host/…`；不支援 `--allow-host-jobs`，須用 `--tool-image` |
+
+- `CTF_DOCKER` 可覆寫 docker 執行檔；`CTF_CONTAINER_PLATFORM` 覆寫容器平台（例如 `linux/amd64`；空字串表示不指定）；`CTF_CONTAINER_USER` 覆寫容器 `--user`（空字串表示交給映像預設）。
+- Apple Silicon 建置目前 x86_64-only 的 Dockerfile 時要指定平台：`docker build --platform linux/amd64 -t ctf-tool-image:dev docker/tool-image`；若已有 arm64 本地映像，執行時不需要 `--platform`。
+- 建議使用 `.nvmrc` 的 Node 24；Node 26 也能通過 `npm run check`，但以 `npx tsx` 直接執行時可能多印 tsx 的 deprecation warning。
+
 ## 批次（多題）
 
 ```bash

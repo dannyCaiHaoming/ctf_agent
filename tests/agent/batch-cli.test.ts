@@ -30,7 +30,7 @@ async function setUp(input: BatchFixtureInput) {
 
 /** `preload` 在 CLI 之前載入；只用來縮短固定的進展間隔。`env` 追加合成環境變數。 */
 function start(cwd: string, args: readonly string[], preload: readonly string[] = [], env: Readonly<Record<string, string>> = {}) {
-  const child = spawn(process.execPath, [...preload, TSX].flatMap(module => ['--import', module]).concat(CLI, ...args), {
+  const child = spawn(process.execPath, ['--disable-warning=DEP0205', ...[...preload, TSX].flatMap(module => ['--import', module]).concat(CLI, ...args)], {
     cwd, env: { PATH: process.env.PATH!, HOME: cwd, OFFLINE_MODEL_KEY: 'offline-model-key-0123456789', ...env }, stdio: ['ignore', 'pipe', 'pipe']
   });
   let stdout = '', stderr = '';

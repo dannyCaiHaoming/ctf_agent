@@ -10,6 +10,7 @@ import type { BudgetSnapshot } from './budget.js';
 import type { CallbackRunLimits } from './callback/types.js';
 import { parseEntryTargets, type ChallengeEntry } from './challenges.js';
 import { stagePrivateFile } from './files.js';
+import { resolveHostEnvironment } from './host-env.js';
 import type { LaunchOptions, RunStatus } from './launch.js';
 import {
   assertDeployment, createBatchDirectory, createRunDirectory, loadProfile, loadProfileChallenges, loadSharedAssets, PreparationCancelled, prepareBatchRun,
@@ -189,9 +190,10 @@ export async function launchBatch(options: BatchOptions): Promise<BatchResult> {
   const startedAt = new Date();
 
   // 可純計算的檢查先做完，才查映像、建目錄。
+  const hostEnv = resolveHostEnvironment(options.hostEnv);
   const profile = await loadProfile(options.profile);
   const deployment = effectiveDeployment(profile.deployment);
-  assertDeployment(profile, deployment, options);
+  assertDeployment(profile, deployment, options, hostEnv);
   const list = await loadProfileChallenges(profile);
   rejectSignals(options, new Set(list.entries.map(entry => entry.id)));
   const plan = planBatch({

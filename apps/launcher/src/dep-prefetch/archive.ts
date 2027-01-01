@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process';
 import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { promisify } from 'node:util';
+import type { HostEnvironment } from '../host-env.js';
 import { DEP_CAPS, type DepLimits, type DepPrefetchOptions, type FoundMaterialFile } from './types.js';
 
 export const SCAN_TEXT_LIMIT = { files: 64, bytes: 256 << 10, totalBytes: 4 << 20 } as const;
@@ -276,12 +277,13 @@ export async function findDepsMaterials(
   materials: DepPrefetchOptions['materials'],
   docker = 'docker',
   limits: Pick<DepLimits, 'pomFiles' | 'textFiles' | 'textTotalBytes'> = { pomFiles: DEP_CAPS.pomFiles, textFiles: SCAN_TEXT_LIMIT.files, textTotalBytes: SCAN_TEXT_LIMIT.totalBytes },
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  hostEnv?: HostEnvironment
 ): Promise<{ poms: FoundMaterialFile[]; texts: FoundMaterialFile[]; skipped: number }> {
   if (!materials.length) return { poms: [], texts: [], skipped: 0 };
   const mounts = materials.flatMap((m, i) => ['-v', `${m.dir}:/m/${i}:ro`]);
   const stdout = await execUntilClosed(docker, [
-    'run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+    'run', '--rm', ...(hostEnv?.containerPlatformArgs() ?? []), '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
     ...mounts, image, 'python3', '-I', '-c', SCAN_SCRIPT,
     String(limits.pomFiles), String(DEP_CAPS.pomBytes),
     String(limits.textFiles), String(SCAN_TEXT_LIMIT.bytes), String(limits.textTotalBytes),
@@ -311,6 +313,7 @@ export async function safeUnpackInContainer(params: {
   image: string;
   docker: string;
   signal?: AbortSignal;
+  hostEnv?: HostEnvironment;
 }): Promise<void> {
   params.signal?.throwIfAborted();
   await mkdir(params.destDir, { recursive: true });
@@ -318,11 +321,13 @@ export async function safeUnpackInContainer(params: {
   const archiveName = params.archivePath.slice(archiveDir.length + 1);
   const uid = process.getuid?.();
   const gid = process.getgid?.();
+  const user = params.hostEnv?.containerUser ?? (uid !== undefined && gid !== undefined ? `${uid}:${gid}` : undefined);
+  const mount = (source: string, target: string, readOnly = false) => params.hostEnv ? params.hostEnv.mountArgs(source, target, readOnly) : ['-v', `${source}:${target}${readOnly ? ':ro' : ''}`];
   const args = [
-    'run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-    ...(uid !== undefined && gid !== undefined ? ['--user', `${uid}:${gid}`] : []),
-    '-v', `${archiveDir}:/archive:ro`,
-    '-v', `${params.destDir}:/out`,
+    'run', '--rm', ...(params.hostEnv?.containerPlatformArgs() ?? []), '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+    ...(user ? ['--user', user] : []),
+    ...mount(archiveDir, '/archive', true),
+    ...mount(params.destDir, '/out'),
     params.image, 'python3', '-I', '-c', SAFE_UNPACK_SCRIPT,
     `/archive/${archiveName}`, '/out', String(DEP_CAPS.unpackFiles), String(DEP_CAPS.unpackBytes)
   ];

@@ -70,8 +70,8 @@ export async function executeSingleRun(input: SingleRunInput): Promise<SingleRun
   let stopReason: string | undefined, closed = false, httpUnknown = 0, pacedUnknown = false;
   const stopping = new AbortController();
   const agents = new Set<Agent>(), problems: string[] = [];
-  const containers = toolImage ? new ToolContainers({ image: toolImage.id, prefix: containerPrefix(runId), mounts: toolImage.mounts, ...(toolImage.env ? { extraEnv: toolImage.env } : {}) }) : undefined;
-  const jobs = new JobManager({ jobsRoot: join(prepared.stateDir, 'jobs'), ...(containers ? { containers } : {}) });
+  const containers = toolImage ? new ToolContainers({ image: toolImage.id, prefix: containerPrefix(runId), hostEnv: prepared.hostEnv, mounts: toolImage.mounts, ...(toolImage.env ? { extraEnv: toolImage.env } : {}) }) : undefined;
+  const jobs = new JobManager({ jobsRoot: join(prepared.stateDir, 'jobs'), hostEnv: prepared.hostEnv, ...(containers ? { containers } : {}) });
   /** 停止時啟動的非同步動作：拒絕記成問題，不能成為未處理的 rejection。 */
   const background = (what: string, work: Promise<unknown>) => { work.catch((error: unknown) => { problems.push(`${what}: ${describe(error)}`); }); };
   const abortSessions = () => { for (const agent of agents) background('agent abort', agent.abort()); };
@@ -122,7 +122,7 @@ export async function executeSingleRun(input: SingleRunInput): Promise<SingleRun
   const { materialsDir: _host, ...published } = challenge;
   trace.event('run.start', {
     run: runId, profile: profile.profileId, budget: budgetLimits, deployment, revision: prepared.revision, engine: { name: 'pi', version: PI_VERSION },
-    jobRunner: toolImage ? { kind: 'container', image: toolImage.image, id: toolImage.id } : { kind: 'host' }, retrieval: 'keyword search and skill files only; no vector retrieval',
+    jobRunner: toolImage ? { kind: 'container', image: toolImage.image, id: toolImage.id } : { kind: 'host' }, hostEnv: prepared.hostEnv.name, retrieval: 'keyword search and skill files only; no vector retrieval',
     challenges: [published], judges: judge ? [challenge.id] : [], warnings: callbacks.warnings()
   });
   // 進展行只取計數、id 與封閉列舉的狀態；題名、停止原因、錯誤與模型文字都不進去。

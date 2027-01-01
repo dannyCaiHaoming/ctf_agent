@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PrefetchRunLimits } from './allocation.js';
+import type { HostEnvironment } from './host-env.js';
 import { execUntilClosed } from './dep-prefetch/archive.js';
 import { openSeed, readCacheFile, readSeed } from './dep-prefetch/files.js';
 import { ALLOCATION_ZERO, ByteMeter, DepPrefetchFailed } from './dep-prefetch/types.js';
@@ -134,6 +135,8 @@ export interface PrefetchOptions {
   signal?: AbortSignal;
   fetch?: (url: string) => Promise<Uint8Array>;
   docker?: string;
+  /** 宿主環境 adapter；提供 docker 命令、平台參數與容器 user。 */
+  hostEnv?: HostEnvironment;
   /** Test seam: replaces the container-side lockfile search. */
   find?: (image: string, materials: PrefetchOptions['materials']) => Promise<{ files: Lockfile[]; skipped: number }>;
 }
@@ -183,9 +186,9 @@ const fullLimits: CrateLimits = {
   lockfiles: CRATE_LIMITS.lockfiles, lockfileTotal: CRATE_LIMITS.lockfileTotal, crates: CRATE_LIMITS.crates, crateTotalBytes: CRATE_LIMITS.totalBytes
 };
 
-export async function findLockfiles(image: string, materials: PrefetchOptions['materials'], docker = 'docker', limits: CrateLimits = fullLimits, signal?: AbortSignal): Promise<{ files: Lockfile[]; skipped: number }> {
+export async function findLockfiles(image: string, materials: PrefetchOptions['materials'], docker = 'docker', limits: CrateLimits = fullLimits, signal?: AbortSignal, hostEnv?: HostEnvironment): Promise<{ files: Lockfile[]; skipped: number }> {
   const mounts = materials.flatMap((m, i) => ['-v', `${m.dir}:/m/${i}:ro`]);
-  const stdout = await execUntilClosed(docker, ['run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', ...mounts,
+  const stdout = await execUntilClosed(docker, ['run', '--rm', ...(hostEnv?.containerPlatformArgs() ?? []), '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', ...mounts,
     image, 'python3', '-I', '-c', FIND_SCRIPT, String(limits.lockfiles), String(CRATE_LIMITS.lockfileBytes), String(limits.lockfileTotal),
     ...materials.map((_, i) => `/m/${i}`)], { maxBuffer: limits.lockfileTotal * 2 + (1 << 20), signal });
   const parsed = JSON.parse(stdout) as { files: Array<{ root: string; path: string; content: string }>; skipped: number };
@@ -197,7 +200,7 @@ export async function findLockfiles(image: string, materials: PrefetchOptions['m
 
 /** Never throws for an ordinary failure: the run continues without the mounts and the record says why. */
 export async function prefetchCrates(options: PrefetchOptions): Promise<PrefetchRecord> {
-  const started = Date.now(), docker = options.docker ?? 'docker', limits = options.limits ?? fullLimits, { signal } = options;
+  const started = Date.now(), hostEnv = options.hostEnv, docker = options.docker ?? hostEnv?.docker ?? 'docker', limits = options.limits ?? fullLimits, { signal } = options;
   const record: PrefetchRecord = { result: 'skipped', lockfiles: [], lockfilesSkipped: 0, crates: 0, downloaded: 0, cacheHits: 0, bytes: 0,
     skipped: { path: 0, git: 0, otherRegistry: 0, missingChecksum: 0 }, durationMs: 0, mounts: [] };
   const done = (result: PrefetchRecord['result'], reason?: string) => ({ ...record, result, ...(reason ? { reason } : {}), durationMs: Date.now() - started,
@@ -207,7 +210,7 @@ export async function prefetchCrates(options: PrefetchOptions): Promise<Prefetch
   const meter = new ByteMeter(limits.crateTotalBytes);
   const accept = (bytes: number) => { if (!meter.take(bytes)) throw new PrefetchFailed('limit'); };
   try {
-    const found = await (options.find ?? ((i, m) => findLockfiles(i, m, docker, limits, signal)))(options.image, options.materials);
+    const found = await (options.find ?? ((i, m) => findLockfiles(i, m, docker, limits, signal, hostEnv)))(options.image, options.materials);
     record.lockfilesSkipped = found.skipped;
     if (!found.files.length) return done('skipped', 'no Cargo.lock in materials');
     // 容器內的掃描上限之外，host 再查一次回傳資料。
@@ -263,10 +266,12 @@ export async function prefetchCrates(options: PrefetchOptions): Promise<Prefetch
     const root = join(options.stateDir, 'crates'), vendor = join(root, 'vendor'), config = join(root, 'config.toml');
     await rm(root, { recursive: true, force: true }); await mkdir(vendor, { recursive: true });
     const uid = process.getuid?.(), gid = process.getgid?.();
+    const user = hostEnv?.containerUser ?? (uid !== undefined && gid !== undefined ? `${uid}:${gid}` : undefined);
+    const mount = (source: string, target: string, readOnly = false) => hostEnv ? hostEnv.mountArgs(source, target, readOnly) : ['-v', `${source}:${target}${readOnly ? ':ro' : ''}`];
     try {
-      await execUntilClosed(docker, ['run', '--rm', '-i', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-        ...(uid !== undefined && gid !== undefined ? ['--user', `${uid}:${gid}`] : []),
-        '-v', `${options.cacheDir}:/cache:ro`, '-v', `${vendor}:/vendor`, options.image, 'python3', '-I', '-c', EXTRACT_SCRIPT
+      await execUntilClosed(docker, ['run', '--rm', '-i', ...(hostEnv?.containerPlatformArgs() ?? []), '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+        ...(user ? ['--user', user] : []),
+        ...mount(options.cacheDir, '/cache', true), ...mount(vendor, '/vendor'), options.image, 'python3', '-I', '-c', EXTRACT_SCRIPT
       ], { maxBuffer: 1 << 20, input: JSON.stringify(crates), signal });
     } catch {
       await rm(root, { recursive: true, force: true }); signal?.throwIfAborted(); return done('failed', 'unpack');

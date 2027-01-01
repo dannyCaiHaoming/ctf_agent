@@ -1,16 +1,17 @@
 // 工具映像的查驗與給模型看的摘要：唯一直接呼叫 docker 的啟動步驟，單獨放置。
 import { execFileSync } from 'node:child_process';
 import { Blocked } from './blocked.js';
+import type { HostEnvironment } from './host-env.js';
 import { TOOL_INVENTORY_PATH } from './job-tools.js';
 import { sha256 } from './files.js';
 
 /** Image id and inventory hash recorded as run evidence; the containers run the image by id, not by a movable tag. */
-export async function inspectToolImage(image: string) {
-  const docker = (...args: string[]) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 << 20 });
+export async function inspectToolImage(image: string, hostEnv?: HostEnvironment) {
+  const docker = (...args: string[]) => execFileSync(hostEnv?.docker ?? 'docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 << 20 });
   let id: string, inventory: string;
   try {
     id = docker('image', 'inspect', '--format', '{{.Id}}', image).trim();
-    inventory = docker('run', '--rm', '--network', 'none', id, 'cat', TOOL_INVENTORY_PATH);
+    inventory = docker('run', '--rm', ...(hostEnv?.containerPlatformArgs() ?? []), '--network', 'none', id, 'cat', TOOL_INVENTORY_PATH);
   } catch { throw new Blocked(`tool image unavailable: ${image}`); }
   return { image, id, inventoryPath: TOOL_INVENTORY_PATH, inventorySha256: sha256(inventory), inventory: JSON.parse(inventory) as unknown };
 }

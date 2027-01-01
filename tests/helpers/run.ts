@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { launchBatch, type BatchItemResult, type BatchOptions, type BatchReport, type BatchResult } from '../../apps/launcher/src/batch.js';
@@ -40,7 +40,7 @@ export interface BatchFixtureInput {
 export async function batchFixture(temp: TempCleanup, input: BatchFixtureInput) {
   const model = await startScriptedModel(input.reply);
   temp.register(() => model.close());
-  const dir = temp.tempDir('batch-run-');
+  const dir = realpathSync(temp.tempDir('batch-run-'));
   const write = async (name: string, value: unknown) => {
     await mkdir(join(dir, name, '..'), { recursive: true });
     await writeFile(join(dir, name), typeof value === 'string' ? value : JSON.stringify(value));

@@ -51,7 +51,8 @@ function checkScan(poms: FoundMaterialFile[], texts: FoundMaterialFile[], limits
  */
 export async function prefetchDeps(options: DepPrefetchOptions): Promise<DepPrefetchRecord> {
   const started = Date.now();
-  const docker = options.docker ?? 'docker';
+  const hostEnv = options.hostEnv;
+  const docker = options.docker ?? hostEnv?.docker ?? 'docker';
   const runtimeAllowlist = new Set((options.runtimeAllowlist ?? DEFAULT_RUNTIME_ALLOWLIST).map(h => h.toLowerCase()));
   const redirectHostPatterns = options.redirectHostPatterns ?? DEFAULT_RUNTIME_REDIRECT_ALLOWLIST;
   const fetchFn = options.fetch ?? (async (url, opts) => safeOfficialFetch(url, {
@@ -82,7 +83,7 @@ export async function prefetchDeps(options: DepPrefetchOptions): Promise<DepPref
     const scanLimits = {
       pomFiles: mavenZero ? 0 : limits.pomFiles, textFiles: runtimeZero ? 0 : limits.textFiles, textTotalBytes: runtimeZero ? 0 : limits.textTotalBytes
     };
-    const scanFn = options.scan ?? ((img, mats) => findDepsMaterials(img, mats, docker, scanLimits, signal));
+    const scanFn = options.scan ?? ((img, mats) => findDepsMaterials(img, mats, docker, scanLimits, signal, hostEnv));
     const scanned = await scanFn(options.image, options.materials);
     const poms = mavenZero ? [] : scanned.poms, texts = runtimeZero ? [] : scanned.texts;
     checkScan(poms, texts, scanLimits);
@@ -112,6 +113,7 @@ export async function prefetchDeps(options: DepPrefetchOptions): Promise<DepPref
       ...(signal ? { signal } : {}),
       image: options.image,
       docker,
+      ...(hostEnv ? { hostEnv } : {}),
       allowlist: runtimeAllowlist,
       allowFakeIpProxy: options.allowFakeIpProxy,
       proxyUrl: options.proxyUrl,

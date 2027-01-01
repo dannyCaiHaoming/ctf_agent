@@ -15,6 +15,7 @@ import { loadChallengeIndex, parseChallengeEntry, validateChallengeFiles, type C
 import { prefetchCrates, type Mount } from './crate-prefetch.js';
 import { prefetchDeps } from './dep-prefetch.js';
 import { git, inside, nearest, resolveReal } from './files.js';
+import { assertHostJobsAllowed, resolveHostEnvironment, type HostEnvironment } from './host-env.js';
 import { DEPS_MOUNT } from './job-tools.js';
 import type { LaunchOptions } from './launch.js';
 import { loadPiConfig, type LoadedPiConfig } from './pi-config.js';
@@ -33,6 +34,7 @@ export interface PreparedRun {
   /** `branch` 只在啟用分支時載入。 */
   prompts: { solver: string; branch?: string; verifier: string }; skillRoot: string;
   toolImage?: { image: string; id: string; summary?: string; mounts: Mount[]; env?: Record<string, string> };
+  hostEnv: HostEnvironment;
   revision: { commit: string; dirty: boolean };
 }
 
@@ -46,6 +48,7 @@ export interface SharedReadOnlyAssets {
   readonly deployment: Readonly<DeploymentSettings>;
   readonly prompts: Readonly<{ solver: string; verifier: string; branch?: string }>;
   readonly skillRoot: string;
+  readonly hostEnv: HostEnvironment;
   readonly revision: Readonly<{ commit: string; dirty: boolean }>;
   readonly image?: Readonly<Awaited<ReturnType<typeof inspectToolImage>>>;
 }
@@ -73,8 +76,9 @@ async function outsideRepositories(path: string, productDir: string, what: strin
 }
 
 /** 部署範圍不明確或缺少隔離時一律不啟動。 */
-export function assertDeployment(profile: ReleaseProfile, deployment: DeploymentSettings, options: Pick<LaunchOptions, 'toolImage' | 'allowHostJobs'>): void {
+export function assertDeployment(profile: ReleaseProfile, deployment: DeploymentSettings, options: Pick<LaunchOptions, 'toolImage' | 'allowHostJobs'>, hostEnv?: HostEnvironment): void {
   const { budget } = profile, explicit = profile.deployment?.mode, { callback } = deployment;
+  if (hostEnv) assertHostJobsAllowed(hostEnv, options.allowHostJobs);
   if (budget.allowCallbackHttpStatic && (explicit !== 'local-docker' || callback?.policy !== 'allowed' || callback.backend !== 'local-listener')) {
     throw new Blocked('budget.allowCallbackHttpStatic requires an explicit deployment.mode local-docker with an allowed local-listener callback');
   }
@@ -156,21 +160,22 @@ async function locate(options: Pick<LaunchOptions, 'product' | 'runsRoot'>, prof
   return { productDir, pi, runsRoot };
 }
 
-async function completeAssets(options: Pick<LaunchOptions, 'toolImage'>, profile: ReleaseProfile, location: Location, deployment: DeploymentSettings, callbackToken: string | undefined): Promise<SharedReadOnlyAssets> {
+async function completeAssets(options: Pick<LaunchOptions, 'toolImage'>, profile: ReleaseProfile, location: Location, deployment: DeploymentSettings, callbackToken: string | undefined, hostEnv: HostEnvironment): Promise<SharedReadOnlyAssets> {
   const secrets = [...location.pi.secrets, ...(callbackToken ? [callbackToken] : [])];
   const { skillRoot, ...prompts } = await loadPrompts(location.productDir, secrets, profile.budget.solverMaxBranches > 0);
-  const image = options.toolImage ? await inspectToolImage(options.toolImage) : undefined;
+  const image = options.toolImage ? await inspectToolImage(options.toolImage, hostEnv) : undefined;
   return {
-    ...location, secrets, ...(callbackToken ? { callbackToken } : {}), deployment, prompts, skillRoot,
+    ...location, secrets, ...(callbackToken ? { callbackToken } : {}), deployment, prompts, skillRoot, hostEnv,
     revision: { commit: git(repoRoot, 'rev-parse', 'HEAD') ?? 'unavailable', dirty: (git(repoRoot, 'status', '--porcelain') ?? '?') !== '' },
     ...(image ? { image } : {})
   };
 }
 
 /** 批次在建立任何目錄之前載入一次；任何一項失敗都是整批的設定拒絕。 */
-export async function loadSharedAssets(options: Pick<LaunchOptions, 'product' | 'runsRoot' | 'toolImage'>, profile: ReleaseProfile, deployment: DeploymentSettings): Promise<SharedReadOnlyAssets> {
+export async function loadSharedAssets(options: Pick<LaunchOptions, 'product' | 'runsRoot' | 'toolImage' | 'hostEnv'>, profile: ReleaseProfile, deployment: DeploymentSettings): Promise<SharedReadOnlyAssets> {
+  const hostEnv = resolveHostEnvironment(options.hostEnv);
   const location = await locate(options, profile);
-  return completeAssets(options, profile, location, deployment, readCallbackToken(deployment));
+  return completeAssets(options, profile, location, deployment, readCallbackToken(deployment), hostEnv);
 }
 
 /** `batches` 保留給批次父目錄。 */
@@ -233,19 +238,20 @@ interface ToolImageInput {
   /** `crates`／`deps` 是本次可寫快取；`*Seed` 是只讀的預熱來源。 */
   cache: { crates: string; deps: string; crateSeed?: string; depSeed?: string };
   options: Pick<LaunchOptions, 'allowFakeIpProxy' | 'depProxy' | 'depTimeoutMs'>;
+  hostEnv: HostEnvironment;
   limits?: PrefetchRunLimits;
   signal?: AbortSignal;
 }
 
-async function prepareToolImage({ image, challenge, secrets, directories, cache, options, limits, signal }: ToolImageInput): Promise<PreparedRun['toolImage']> {
+async function prepareToolImage({ image, challenge, secrets, directories, cache, options, hostEnv, limits, signal }: ToolImageInput): Promise<PreparedRun['toolImage']> {
   const redactor = createRedactor(secrets);
   const evidence = (name: string, value: unknown) => writeFile(join(directories.evidenceDir, name), JSON.stringify(redactor.value(value).value, null, 2), { flag: 'wx', mode: 0o600 });
   await evidence('tool-image.json', image);
   const materials = [{ challenge: challenge.id, dir: challenge.materialsDir }];
   const common = { image: image.id, materials, stateDir: directories.stateDir, ...(limits ? { limits } : {}), ...(signal ? { signal } : {}) };
-  const crates = await prefetchCrates({ ...common, cacheDir: cache.crates, ...(cache.crateSeed ? { seedCacheDir: cache.crateSeed } : {}) });
+  const crates = await prefetchCrates({ ...common, cacheDir: cache.crates, hostEnv, ...(cache.crateSeed ? { seedCacheDir: cache.crateSeed } : {}) });
   const deps = await prefetchDeps({
-    ...common, cacheDir: cache.deps, ...(cache.depSeed ? { seedCacheDir: cache.depSeed } : {}),
+    ...common, cacheDir: cache.deps, hostEnv, ...(cache.depSeed ? { seedCacheDir: cache.depSeed } : {}),
     ...(options.allowFakeIpProxy ? { allowFakeIpProxy: true } : {}), ...(options.depProxy ? { proxyUrl: options.depProxy } : {}), ...(options.depTimeoutMs !== undefined ? { runtimeTimeoutMs: options.depTimeoutMs } : {})
   });
   const mounts = [...crates.mounts, ...deps.mounts];
@@ -261,7 +267,7 @@ function assemble(shared: SharedReadOnlyAssets, run: Pick<PreparedRun, 'runId' |
     secrets: [...shared.secrets], ...(shared.callbackToken ? { callbackToken: shared.callbackToken } : {}),
     // 子 Run 或 SDK 可能改寫巢狀設定，每題各持一份。
     pi: structuredClone(shared.pi), deployment: structuredClone(shared.deployment), challenge: run.challenge,
-    prompts: { ...shared.prompts }, skillRoot: shared.skillRoot, ...(run.toolImage ? { toolImage: run.toolImage } : {}), revision: { ...shared.revision }
+    prompts: { ...shared.prompts }, skillRoot: shared.skillRoot, hostEnv: shared.hostEnv, ...(run.toolImage ? { toolImage: run.toolImage } : {}), revision: { ...shared.revision }
   };
 }
 
@@ -277,6 +283,7 @@ function selectEntry(list: ChallengeIndex, id: string | undefined): ChallengeEnt
 
 /** 單題入口的準備：清單只有一題，或以 `challenge` 指定其中一題。 */
 export async function prepare(options: LaunchOptions, profile: ReleaseProfile): Promise<PreparedRun> {
+  const hostEnv = resolveHostEnvironment(options.hostEnv);
   const location = await locate(options, profile);
   const runId = options.runId ?? `run_${randomUUID()}`;
   assertRunId(runId);
@@ -289,7 +296,7 @@ export async function prepare(options: LaunchOptions, profile: ReleaseProfile): 
   const deployment = effectiveDeployment(profile.deployment), secrets = [...location.pi.secrets];
   let callbackToken: string | undefined, challenge: PreparedChallenge;
   try {
-    assertDeployment(profile, deployment, options);
+    assertDeployment(profile, deployment, options, hostEnv);
     callbackToken = readCallbackToken(deployment);
     if (callbackToken) secrets.push(callbackToken);
     const list = await loadProfileChallenges(profile);
@@ -298,10 +305,10 @@ export async function prepare(options: LaunchOptions, profile: ReleaseProfile): 
     if (options.signal?.aborted) throw new PreparationCancelled(directories.runDir);
     return await rejectPreparation(directories.evidenceDir, secrets, cause);
   }
-  const shared = await completeAssets(options, profile, location, deployment, callbackToken);
+  const shared = await completeAssets(options, profile, location, deployment, callbackToken, hostEnv);
   const cache = (name: string) => join(homedir(), '.ctf-agent', name);
   const toolImage = shared.image ? await prepareToolImage({
-    image: shared.image, challenge, secrets, directories, options,
+    image: shared.image, challenge, secrets, directories, options, hostEnv: shared.hostEnv,
     cache: { crates: options.crateCache ?? cache('crate-cache'), deps: options.depCache ?? cache('dep-cache') },
     ...(options.signal ? { signal: options.signal } : {})
   }) : undefined;
@@ -337,7 +344,7 @@ export async function prepareBatchRun({ shared, list, entry, runId, directories,
     const prefetch = join(directories.stateDir, 'prefetch');
     await mkdir(prefetch, { mode: 0o700 });
     toolImage = await prepareToolImage({
-      image: shared.image, challenge, secrets, directories, options, limits, signal,
+      image: shared.image, challenge, secrets, directories, options, hostEnv: shared.hostEnv, limits, signal,
       cache: {
         crates: join(prefetch, 'crates'), deps: join(prefetch, 'deps'),
         ...(options.crateCache ? { crateSeed: options.crateCache } : {}), ...(options.depCache ? { depSeed: options.depCache } : {})

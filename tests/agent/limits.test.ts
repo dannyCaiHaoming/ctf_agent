@@ -355,7 +355,12 @@ it('中止後傳輸層尚未回報停下：排隊中的請求不能提早取得�
   await sleep(700);
   expect(model.requests).toEqual([]);
 
-  try { stuck[0]!.onError(new Error('synthetic transport stop')); } catch { /* fetch 端早已結束 */ }
+  // Node 26 的 fetch 使用 v2 handler（onResponseError）；Node 24 使用舊介面的 onError。兩者都代表傳輸層回報停下。
+  const handler = stuck[0]! as unknown as { onError?: (error: Error) => void; onResponseError?: (controller: unknown, error: Error) => void };
+  try {
+    if (handler.onError) handler.onError(new Error('synthetic transport stop'));
+    else handler.onResponseError?.(undefined, new Error('synthetic transport stop'));
+  } catch { /* fetch 端早已結束 */ }
   expect((await second).stopReason).toBe('stop');
   // 只歸還一次：容量仍是 1。
   const release = await slots.acquire();

@@ -25,6 +25,8 @@ export interface LaunchOptions {
   /** job 在這個映像的無網路容器內執行；沒給時必須明確設定 `allowHostJobs`。 */
   toolImage?: string; allowHostJobs?: boolean;
   crateCache?: string; depCache?: string; allowFakeIpProxy?: boolean; depProxy?: string; depTimeoutMs?: number;
+  /** 宿主環境 profile（mac-docker／windows-cage／linux-docker／windows-native）；省略時讀 CTF_HOST_ENV，預設 auto。 */
+  hostEnv?: string;
   /** 宿主綁定的裁判；只能由程式傳入，設定檔與模型都不能指定。 */
   completionJudges?: Readonly<Record<string, CompletionJudge>>;
   /** 使用者主動停止。 */
@@ -62,7 +64,7 @@ export type ParsedCli = { mode: 'single'; options: LaunchOptions } | { mode: 'ba
 
 const VALUE_FLAGS: Record<string, string> = {
   profile: 'profile', 'runs-root': 'runsRoot', 'run-id': 'runId', product: 'product', 'deadline-ms': 'deadlineMs', experience: 'experience', 'tool-image': 'toolImage',
-  'crate-cache': 'crateCache', 'dep-cache': 'depCache', 'dep-proxy': 'depProxy', 'dep-timeout-ms': 'depTimeoutMs',
+  'crate-cache': 'crateCache', 'dep-cache': 'depCache', 'dep-proxy': 'depProxy', 'dep-timeout-ms': 'depTimeoutMs', 'host-env': 'hostEnv',
   challenge: 'challenge', 'batch-id': 'batchId', concurrency: 'concurrency'
 };
 const SWITCH_FLAGS: Record<string, string> = { 'allow-host-jobs': 'allowHostJobs', 'allow-fake-ip-proxy': 'allowFakeIpProxy', batch: 'batch' };

@@ -43,6 +43,21 @@ function delay(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+/** macOS 沒有 setsid；用 Node 的 detached spawn 建立新 session，供容器 prologue 與 host job 測試使用。 */
+function setsidShim(dir: string): string {
+  const path = join(dir, 'setsid');
+  writeFileSync(path, `#!${process.execPath}
+const { spawn } = require('node:child_process');
+const argv = process.argv.slice(2);
+const wait = argv[0] === '-w';
+if (wait) argv.shift();
+const child = spawn(argv[0], argv.slice(1), { detached: true, stdio: 'inherit' });
+if (wait) child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)));
+else child.unref();
+`, { mode: 0o755 });
+  return path;
+}
+
 async function waitUntil(ready: () => boolean, timeoutMs = 10000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!ready()) {
@@ -579,7 +594,8 @@ describe('job.run probes', { timeout: 25_000 }, () => {
     const manager = new JobManager({ jobsRoot }), b = binding('probes-held-pipe');
     temp.register(() => { try { process.kill(pidFrom(b, 'held.pid'), 'SIGKILL'); } catch { /* 已結束 */ } });
     // 子行程脫離行程組（寫出 pid 代表 setsid 已生效）後仍持有 stdout／stderr。
-    const held = "setsid sh -c 'echo $$ > held.tmp && mv held.tmp held.pid; exec sleep 5' & while [ ! -f held.pid ]; do sleep 0.02; done; echo held";
+    const setsid = process.platform === 'darwin' ? setsidShim(root) : 'setsid';
+    const held = `${setsid} sh -c 'echo $$ > held.tmp && mv held.tmp held.pid; exec sleep 5' & while [ ! -f held.pid ]; do sleep 0.02; done; echo held`;
     const terminal = await settle(manager, b, { probes: [{ name: 'missing', argv: ['ctf-probe-no-such-program'] }, { name: 'held', argv: ['sh', '-c', held] }] });
     expect(terminal).toMatchObject({ state: 'failed_to_start', reapIncomplete: false });
     expect(terminal.probes[1]).toMatchObject({ name: 'held', exitCode: 0, timedOut: false, stdoutBytes: 5 });
@@ -738,8 +754,9 @@ describe('job.run probes', { timeout: 25_000 }, () => {
    */
   function statefulDocker() {
     const base = mkdtempSync(join(root, 'docker-state-')), state = join(base, 'ctf-jobs'), fake = join(base, 'docker');
+    const setsid = process.platform === 'darwin' ? setsidShim(base) : '/usr/bin/setsid';
     writeFileSync(fake, `#!/bin/sh
-swap() { printf '%s' "$1" | sed 's#/tmp/ctf-jobs#${state}#g'; }
+swap() { printf '%s' "$1" | sed -e 's#/tmp/ctf-jobs#${state}#g' -e 's#/usr/bin/setsid#${setsid}#g'; }
 [ "$1" = exec ] || exit 0
 shift
 if [ "$1" = -w ]; then

@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Mount } from '../crate-prefetch.js';
+import type { HostEnvironment } from '../host-env.js';
 import { safeUnpackInContainer } from './archive.js';
 import { safeOfficialDownloadToFile, verifyArchiveMagic } from './download.js';
 import { fileExists, meteredFetch, openSeedFile, readCacheFile, readSeed, sha256File, sha256Hex, withCacheLock } from './files.js';
@@ -149,6 +150,7 @@ export async function prefetchRuntimes(params: {
   signal?: AbortSignal;
   image: string;
   docker: string;
+  hostEnv?: HostEnvironment;
   allowlist: ReadonlySet<string>;
   allowFakeIpProxy?: boolean;
   proxyUrl?: string;
@@ -298,7 +300,7 @@ export async function prefetchRuntimes(params: {
             await mkdir(unpackedCacheRoot, { recursive: true });
             const tmpUnpack = join(unpackedCacheRoot, `${archiveSha}.tmp-${randomUUID()}`);
             try {
-              await safeUnpackInContainer({ archivePath, destDir: tmpUnpack, image: params.image, docker: params.docker, ...(signal ? { signal } : {}) });
+              await safeUnpackInContainer({ archivePath, destDir: tmpUnpack, image: params.image, docker: params.docker, ...(params.hostEnv ? { hostEnv: params.hostEnv } : {}), ...(signal ? { signal } : {}) });
               await writeFile(join(tmpUnpack, '.ctf-ready'), JSON.stringify({ sha256: archiveSha, slug, url }, null, 2));
               // 沒有 ready 標記的目錄從未被掛載，可以換掉；有標記的一律沿用、不刪。
               await rm(cachedUnpacked, { recursive: true, force: true });

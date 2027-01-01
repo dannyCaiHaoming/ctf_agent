@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { loadChallengeList } from './challenges.js';
 import { DEPS_MOUNT, RUNTIME_MOUNT_PREFIX, prefetchDeps, type DownloadProgressEvent } from './dep-prefetch.js';
+import { resolveHostEnvironment, type HostEnvironment } from './host-env.js';
 import { TOOL_IMAGE_PATH } from './job-tools.js';
 import { inspectToolImage } from './tool-image.js';
 
@@ -20,6 +21,7 @@ export interface PrefetchCliOptions {
   depProxy?: string;
   depTimeoutMs?: number;
   verifyRuntime?: boolean;
+  hostEnv?: string;
 }
 
 /** Parses arguments for the standalone 0-token dependency pre-warm CLI. */
@@ -60,6 +62,7 @@ export function parsePrefetchArgs(argv: string[]): PrefetchCliOptions {
     allowFakeIpProxy,
     ...(values['dep-proxy'] ? { depProxy: values['dep-proxy'] } : {}),
     ...(values['dep-timeout-ms'] !== undefined ? { depTimeoutMs: Number(values['dep-timeout-ms']) } : {}),
+    ...(values['host-env'] ? { hostEnv: values['host-env'] } : {}),
     verifyRuntime
   };
 }
@@ -71,17 +74,18 @@ function formatProgress(e: DownloadProgressEvent): string {
   return `[dep-prefetch] ${e.event} ${mb}${tot} MiB (${kbps} KiB/s) attempt=${e.attempt} resumed=${e.resumedBytes}${e.reason ? ` reason=${e.reason}` : ''}`;
 }
 
-async function verifyMountedRuntime(imageId: string, source: string, target: string): Promise<{ target: string; verified: boolean; probe: string }> {
+async function verifyMountedRuntime(imageId: string, source: string, target: string, hostEnv?: HostEnvironment): Promise<{ target: string; verified: boolean; probe: string }> {
   const uid = process.getuid?.();
   const gid = process.getgid?.();
+  const user = hostEnv?.containerUser ?? (uid !== undefined && gid !== undefined ? `${uid}:${gid}` : undefined);
   const script = `if [ -x "${target}/bin/java" ]; then "${target}/bin/java" -version 2>&1; else ls -A "${target}" | head -n 5; fi`;
   try {
-    const { stdout, stderr } = await EXEC('docker', [
-      'run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-      ...(uid !== undefined && gid !== undefined ? ['--user', `${uid}:${gid}`] : []),
+    const { stdout, stderr } = await EXEC(hostEnv?.docker ?? 'docker', [
+      'run', '--rm', ...(hostEnv?.containerPlatformArgs() ?? []), '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+      ...(user ? ['--user', user] : []),
       '-e', `PATH=${TOOL_IMAGE_PATH}`,
       '-e', `CTF_DEPS=${DEPS_MOUNT}`,
-      '-v', `${source}:${target}:ro`,
+      ...(hostEnv ? hostEnv.mountArgs(source, target, true) : ['-v', `${source}:${target}:ro`]),
       imageId, '/bin/sh', '-c', script
     ], { encoding: 'utf8', maxBuffer: 1 << 20 });
     const out = (stdout || stderr).trim();
@@ -92,8 +96,9 @@ async function verifyMountedRuntime(imageId: string, source: string, target: str
 }
 
 export async function runPrefetchCli(options: PrefetchCliOptions) {
+  const hostEnv = resolveHostEnvironment(options.hostEnv);
   const list = await loadChallengeList(options.challenges);
-  const toolImage = await inspectToolImage(options.toolImage);
+  const toolImage = await inspectToolImage(options.toolImage, hostEnv);
   const inputRoot = join(options.stateDir, 'input');
   await rm(inputRoot, { recursive: true, force: true });
 
@@ -124,13 +129,14 @@ export async function runPrefetchCli(options: PrefetchCliOptions) {
     allowFakeIpProxy: options.allowFakeIpProxy,
     ...(options.depProxy ? { proxyUrl: options.depProxy } : {}),
     ...(options.depTimeoutMs !== undefined ? { runtimeTimeoutMs: options.depTimeoutMs } : {}),
+    hostEnv,
     onProgress: e => { process.stderr.write(`${formatProgress(e)}\n`); }
   });
 
   const verifications: Array<{ target: string; verified: boolean; probe: string }> = [];
   if (options.verifyRuntime) {
     for (const mount of rec.mounts.filter(m => m.target.startsWith(`${RUNTIME_MOUNT_PREFIX}/`))) {
-      verifications.push(await verifyMountedRuntime(toolImage.id, mount.source, mount.target));
+      verifications.push(await verifyMountedRuntime(toolImage.id, mount.source, mount.target, hostEnv));
     }
   }
 

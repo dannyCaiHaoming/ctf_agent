@@ -3,6 +3,7 @@
 
 import type { PrefetchRunLimits } from '../allocation.js';
 import type { Mount } from '../crate-prefetch.js';
+import type { HostEnvironment } from '../host-env.js';
 import { DEPS_MOUNT } from '../job-tools.js';
 
 export const MAVEN_REPO_MOUNT = `${DEPS_MOUNT}/maven`;
@@ -167,6 +168,8 @@ export interface DepPrefetchOptions {
   limits?: DepLimits;
   signal?: AbortSignal;
   docker?: string;
+  /** 宿主環境 adapter；提供 docker 命令、平台參數與容器 user。 */
+  hostEnv?: HostEnvironment;
   runtimeAllowlist?: ReadonlyArray<string>;
   allowFakeIpProxy?: boolean;
   proxyUrl?: string;
