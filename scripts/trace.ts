@@ -330,20 +330,30 @@ export class RunView {
         case 'branch.auto': return `  自動分支 ${String(e.status)}${e.reason ? `（${String(e.reason)}）` : ''}，請求 ${String(e.requested)} 路`;
         case 'branch.batch': {
           // 紀錄欄位不全時省略該欄，只計得出狀態的分支。
-          const statuses = new Map<string, number>();
+          const statuses = new Map<string, number>(), modes = new Set<string>();
           for (const item of Array.isArray(e.outcomes) ? e.outcomes : []) {
-            const status = (item as { status?: unknown } | null)?.status;
+            const { status, httpMode } = (item ?? {}) as { status?: unknown; httpMode?: unknown };
             if (typeof status === 'string' && status) statuses.set(status, (statuses.get(status) ?? 0) + 1);
+            if (typeof httpMode === 'string' && httpMode) modes.add(httpMode);
           }
           const counts = [...statuses].map(([status, count]) => `${status} ${count}`).join('、');
+          // 分支層的有效 HTTP 模式優先；舊紀錄只有批次層。
+          const access = [...modes].join('／') || (typeof e.httpMode === 'string' ? e.httpMode : '');
           const details = [
             typeof e.requested === 'number' ? `請求 ${e.requested}` : '',
             typeof e.maxConcurrent === 'number' ? `峰值 ${e.maxConcurrent}` : '',
-            typeof e.httpMode === 'string' && e.httpMode ? `模式 ${e.httpMode}` : ''
+            access ? `模式 ${access}` : ''
           ].filter(Boolean).join('、');
           const batch = e.batch !== undefined && e.batch !== null ? ` #${String(e.batch)}` : '';
-          const trigger = typeof e.trigger === 'string' && e.trigger ? `（${e.trigger}）` : '';
-          return `  分支批次${batch}${trigger}${details ? `：${details}` : ''}${counts ? `（${counts}）` : ''}`;
+          const label = [
+            typeof e.trigger === 'string' ? e.trigger : '', typeof e.wave === 'number' ? `wave ${e.wave}` : '', typeof e.mode === 'string' ? e.mode : ''
+          ].filter(Boolean).join('、');
+          return `  分支批次${batch}${label ? `（${label}）` : ''}${details ? `：${details}` : ''}${counts ? `（${counts}）` : ''}`;
+        }
+        case 'branch.thinking': return `  分支思考降檔 ${String(e.session)}：${String(e.from)}→${String(e.effective)}${e.inflightAborted ? '（中止在途回合）' : ''}${e.error ? `，錯誤 ${short(r.error, 80)}` : ''}`;
+        case 'branch.cancel': {
+          const count = (list: unknown) => Array.isArray(list) ? list.length : 0;
+          return `  lead 取消分支：${count(e.cancelled) + count(e.cancelling)} 支${e.refused ? `（拒單 ${String(e.refused)}）` : ''}`;
         }
         case 'branch.cleanup_error': return `  分支回收錯誤 ${String(e.session)}（批次 #${String(e.batch)}）：${short(r.error, 80)}`;
         // 舊紀錄沒有 concurrencyCap。

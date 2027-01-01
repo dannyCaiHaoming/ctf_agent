@@ -36,7 +36,9 @@
         "requireVerification": { "type": "boolean", "default": false, "description": "true 時沒有獨立驗證結果就不能提交。" },
         "solverMaxBranches": { "type": "integer", "minimum": 0, "maximum": 5, "default": 0, "description": "每題同時在途的分支 solver 上限（自動與手動派發共用）；0 關閉。分支在背景與 lead 同時執行，只有時間上限，用量記在共用預算。" },
         "solverBranchHttpMode": { "enum": ["readonly", "shared"], "default": "readonly", "description": "分支的目標 HTTP：readonly 只放行 GET／HEAD／OPTIONS 且無 body；shared 需 solverMaxBranches 大於 0。" },
-        "solverBranchAutoStart": { "type": "boolean", "default": true, "description": "每題開始時由宿主在背景派出通用調查分支，lead 不等它們；只在 solverMaxBranches 大於 0 時有效。" },
+        "solverBranchAutoStart": { "type": "boolean", "default": true, "description": "每題開始時由宿主在背景派出快速偵察分支（Wave 1），lead 不等它們；只在 solverMaxBranches 大於 0 時有效。" },
+        "solverBranchAutoTimeoutMs": { "type": "integer", "minimum": 30000, "maximum": 180000, "default": 90000, "description": "開場自動偵察分支的時間盒（毫秒），仍受回報截止夾限。" },
+        "solverBranchAutoMaxCount": { "type": "integer", "minimum": 1, "maximum": 5, "default": 2, "description": "開場自動偵察分支最多幾支；仍受可用角度與保留給 lead 的名額（solverMaxBranches 不小於 2 時留 1）夾限。" },
         "maxConcurrentModelRequests": { "type": "integer", "minimum": 1, "maximum": 16, "description": "整個 run 同時在途的模型請求上限；省略且未啟用分支時不設上限，啟用分支而省略時為 min(16, solverMaxBranches + 2)。" }
       },
       "if": { "properties": { "solverBranchHttpMode": { "const": "shared" } }, "required": ["solverBranchHttpMode"] },

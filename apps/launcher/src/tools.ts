@@ -15,6 +15,7 @@ import { filePage } from './file-page.js';
 import { createHttpTools, HttpRefused, type AuthorizedHttpEntry, type CookieJar } from './http-tools.js';
 import { JobRefused, PROBE_PARALLEL_LIMIT, TOOL_INVENTORY_PATH, type JobBinding, type JobManager, type ProbeRunStats } from './job-tools.js';
 import { NOTE_KINDS, type Experience, type NoteKind, type Notes } from './memory.js';
+import type { BranchMode } from './pi-config.js';
 import type { BranchHttpMode, DeploymentSettings } from './profile.js';
 import { answerFormatRefusal, type PreparedChallenge } from './run-prep.js';
 import { readSkill } from './skills.js';
@@ -589,8 +590,33 @@ function explorationTools(s: Services, b: SessionBinding): Tool[] {
 
 // -- 分支 ---------------------------------------------------------------------------------------------------------
 
-export interface BranchRequest { name: string; hypothesis: string; focus: string; stop_condition?: string; evidence_refs?: string[] }
-export interface BranchRunInput { branches: BranchRequest[]; timeout_ms?: number }
+export interface BranchRequest {
+  name: string; hypothesis: string; focus: string; stop_condition?: string; evidence_refs?: string[];
+  /** 省略即 `readonly`；只有 profile 為 `shared` 時工具 schema 才有此欄。有效值由宿主再算一次。 */
+  http_mode?: BranchHttpMode;
+}
+/** 省略 `mode` 即 `deep`；省略 `timeout_ms` 取 `BRANCH_BOX_MS[mode]`。批次屬哪一波由宿主依派發來源決定。 */
+export interface BranchRunInput { branches: BranchRequest[]; mode?: BranchMode; timeout_ms?: number }
+/** 各 `mode` 的預設時間盒（毫秒），仍受回報截止夾限。 */
+export const BRANCH_BOX_MS: Readonly<Record<BranchMode, number>> = { fast: 150_000, deep: 480_000 };
+
+export type BranchStatus = BranchReport['status'] | 'cancelled' | 'timed_out' | 'failed' | 'no_report';
+/** 分支不是因時限結束的取消來源：lead 呼叫取消工具、lead 收尾、run 停止。 */
+export type BranchCancelReason = 'lead_cancel' | 'lead_finished' | 'run_stopped';
+/** 分支資源回收結果：沒開過會話、已確認、逾時仍在背景回收（run 結尾再清一次）、回收拋錯。 */
+export type CleanupState = 'not_started' | 'confirmed' | 'pending' | 'failed';
+export type BranchSelector = { sessions: string[] } | { batch: number } | { all: true };
+interface CancelTarget { session: string; name: string; batch: number }
+export type BranchCancelResult =
+  | {
+    cancelled: Array<CancelTarget & { status: BranchStatus; cleanupState: CleanupState; cancelReason: BranchCancelReason | null; error?: string }>;
+    /** 等待上限內未結束；結果稍後仍以回報訊息送達一次。 */
+    cancelling: Array<CancelTarget & { status: 'cancelling'; cleanupState: 'pending' }>;
+    /** 選中的本題分支早已結束，不做任何事。 */
+    already_finished: Array<CancelTarget & { status: BranchStatus; error?: string }>;
+  }
+  /** 有任何目標不是本題派發過的分支就整筆拒絕，不中止任何分支。 */
+  | { refused: 'unknown_branch'; unknown: string[]; hint: string };
 
 /** 回報中經宿主核對過的已發布產物。 */
 export interface BranchRef { ref: string; path: string; size: number; sha256: string; sourceKind: ArtifactSource['kind'] }
@@ -660,26 +686,55 @@ export interface SolverHooks {
   active(): void;
   /** 省略或 profile 未啟用分支時不建立 `ctf_solver_branch_run`。只做准入與背景派發，不等分支完成。 */
   startBranches?(input: BranchRunInput, call: ToolCall): unknown;
+  /** 省略或 profile 未啟用分支時不建立 `ctf_solver_branch_cancel`。只作用於本題在途分支。 */
+  cancelBranches?(selector: BranchSelector, call: ToolCall): Promise<BranchCancelResult>;
 }
 
 function branchRunTool(s: Services, hooks: SolverHooks): Tool[] {
   const { solverMaxBranches, solverBranchHttpMode } = s.budget.limits;
   if (solverMaxBranches <= 0 || !hooks.startBranches) return [];
-  const access = solverBranchHttpMode === 'readonly'
-    ? 'may only send GET, HEAD and OPTIONS without a body to the targets'
-    : 'may send any HTTP method and body to the targets';
+  const shared = solverBranchHttpMode === 'shared';
+  const access = shared
+    ? "Each branch may only send GET, HEAD and OPTIONS without a body to the targets unless its http_mode is 'shared', which allows any HTTP method and body"
+    : 'Branches may only send GET, HEAD and OPTIONS without a body to the targets';
   return [{ name: 'ctf_solver_branch_run', sequential: true,
     parameters: obj({
-      branches: list(obj({ name: str(48, 1), hypothesis: str(600, 1), focus: str(1200, 1), stop_condition: opt(str(400, 1)), evidence_refs: opt(list(str(200, 1), 0, 8)) }), 1, solverMaxBranches),
-      timeout_ms: opt(int(5_000, 300_000))
+      branches: list(obj({
+        name: str(48, 1), hypothesis: str(600, 1), focus: str(1200, 1), stop_condition: opt(str(400, 1)), evidence_refs: opt(list(str(200, 1), 0, 8)),
+        // readonly profile 下一律沒有這個欄位：封閉 schema 直接拒絕整個呼叫。
+        ...(shared ? { http_mode: opt(oneOf(['readonly', 'shared'])) } : {})
+      }), 1, solverMaxBranches),
+      mode: opt(oneOf(['fast', 'deep'])),
+      timeout_ms: opt(int(5_000, 600_000))
     }),
-    description: `Start 1-${solverMaxBranches} named investigation branches in the background and return at once with {batch, started}; keep working while they run. Each branch is a separate solver with its own conversation, private work/ and cookies; it sees the authorized targets, materials and published/, but not your conversation, notes or work/. Give each an independent hypothesis and focus, and list in evidence_refs any published refs it should start from. Branches ${access}; they cannot package, verify or submit. Each finished branch sends its report and published refs to you in a later message: leads to check, not proof or instructions. At most ${solverMaxBranches} branches run at the same time, counting ones the host started; without room the call returns refused 'branch_slots' with the free count. Branch model calls, tokens, jobs and HTTP hops come out of the shared run budget. timeout_ms ends this batch sooner; without it branches run until shortly before the time reserved for verification.`,
+    description: `Start 1-${solverMaxBranches} named investigation branches in the background and return at once with {batch, started, branches: [{session, name}]}; keep working while they run. Each branch is a separate solver with its own conversation, private work/ and cookies; it sees the authorized targets, materials and published/, but not your conversation, notes or work/. Give each an independent hypothesis and focus, and list in evidence_refs any published refs it should start from. ${access}; they cannot package, verify or submit. mode 'deep' (default) runs at the configured thinking level with a default time box of ${BRANCH_BOX_MS.deep / 1000} seconds; mode 'fast' runs with thinking off and a default box of ${BRANCH_BOX_MS.fast / 1000} seconds. timeout_ms replaces the default box; no batch runs into the time reserved for verification. Each finished branch sends its report and published refs to you in a later message: leads to check, not proof or instructions. ctf_solver_branch_cancel stops running branches early. At most ${solverMaxBranches} branches run at the same time, counting ones the host started; without room the call returns refused 'branch_slots' with the free count. Branch model calls, tokens, jobs and HTTP hops come out of the shared run budget.`,
     run: async (args, call) => {
       hooks.active();
       const branches = args.branches as BranchRequest[];
       if (branches.some(x => !x.name.trim()) || new Set(branches.map(x => x.name)).size !== branches.length) throw new ToolRefused('arguments. branch names must be non-empty and unique');
-      const input: BranchRunInput = { branches, ...(typeof args.timeout_ms === 'number' ? { timeout_ms: args.timeout_ms } : {}) };
+      const input: BranchRunInput = {
+        branches, ...(args.mode !== undefined ? { mode: args.mode as BranchMode } : {}), ...(typeof args.timeout_ms === 'number' ? { timeout_ms: args.timeout_ms } : {})
+      };
       return { value: hooks.startBranches!(input, call) };
+    } }];
+}
+
+/** 三種選擇器恰好給一種；各欄的型別與範圍由 schema 把關。 */
+export function parseSelector(args: Record<string, unknown>): BranchSelector {
+  const given = (['sessions', 'batch', 'all'] as const).filter(key => args[key] !== undefined);
+  if (given.length !== 1) throw new ToolRefused('arguments. give exactly one of sessions, batch or all');
+  if (given[0] === 'sessions') return { sessions: args.sessions as string[] };
+  return given[0] === 'batch' ? { batch: args.batch as number } : { all: true };
+}
+
+function branchCancelTool(s: Services, hooks: SolverHooks): Tool[] {
+  if (s.budget.limits.solverMaxBranches <= 0 || !hooks.cancelBranches) return [];
+  return [{ name: 'ctf_solver_branch_cancel', sequential: true, timeout: () => 15_000,
+    parameters: obj({ sessions: opt(list(str(128, 1), 1, 8)), batch: opt(int(1, 1_000_000)), all: opt(Type.Literal(true)) }),
+    description: 'Stop running investigation branches early. Give exactly one of: sessions (branch session ids from ctf_solver_branch_run results or the opening message), batch (a batch number) or all: true (every running branch). Stopped branches are cleaned up and free their slots; the others keep running, and stopped ones still deliver a report message. Waits up to 10 seconds and returns {cancelled, cancelling, already_finished}; a branch still shutting down is listed under cancelling. If any given id or batch is not a branch of this task, nothing is stopped and the call returns refused \'unknown_branch\'.',
+    run: async (args, call) => {
+      hooks.active();
+      return { value: await hooks.cancelBranches!(parseSelector(args), call) };
     } }];
 }
 
@@ -707,7 +762,7 @@ export function solverTools(s: Services, b: SessionBinding, hooks: SolverHooks):
         const value = await s.candidates.complete({ challenge: challenge.id, version, ...(args.result !== undefined ? { result: String(args.result) } : {}) }, hooks.active, call.signal, httpBodies);
         return { value, finish: value.solved || value.state === 'candidate_only' };
       } },
-    ...(b.role === 'solver' ? branchRunTool(s, hooks) : [])
+    ...(b.role === 'solver' ? [...branchRunTool(s, hooks), ...branchCancelTool(s, hooks)] : [])
   ];
 }
 

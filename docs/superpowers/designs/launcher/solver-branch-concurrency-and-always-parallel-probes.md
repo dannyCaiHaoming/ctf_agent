@@ -47,6 +47,8 @@ verification: partial
 
 # Solver 分支並發與 `ctf_job_run` 多 Probe 一律並行
 
+> 取代說明（2027-01-01）：開場自動批次的數量與角度、手動批次 `timeout_ms` 語義、`shared` 模式下的分支 HTTP 權限、「不新增取消工具」與分支思考層級等段落，已由 [Solver 分支兩段式調度、思考分層、主動取消與 HTTP 權限分層](branch-two-wave-and-thinking-tier.md) 取代，取代範圍以該稿 front matter 的 `supersedes_sections_of` 為準。
+
 基準產品程式碼：`23614715`（目前 `HEAD` 為 `063714d2`，其間 `a85b98ae` 與 `063714d2` 僅變更文件與 `scripts/pi-task-progress.ts`，`apps/launcher/src/` 與 `product/` 與 `23614715` 一致）。承接[批次實驗與提交守門](batched-experiments-and-submission-guards.md)、[Probes 並發修復與壓縮保真／配速加固](probes-and-compaction-hardening.md)、[並發能力落差分析](../../analysis/2026-12-30-concurrency-gap-analysis.md)與[上下文與記憶壓縮策略分析](../../analysis/2026-12-29-context-compaction-strategies-and-options.md)。
 
 本設計採納使用者已確認的四項預設：

@@ -27,9 +27,11 @@
 | `requireVerification` | `true` 時沒有獨立驗證就不能提交 |
 | `allowHttpBatch`、`allowHttpBodyPacing`、`allowAsyncJobs`、`allowCallbackRespond`、`allowCallbackHttpStatic` | 預設關閉的能力；關閉時工具參數裡不會出現 |
 | `callbackMaxActivePerSession` | 同時開啟的 callback 通道數 |
-| `solverMaxBranches` | 同時在途的分支求解者上限（0–5，預設 0＝不提供 `ctf_solver_branch_run`，也不自動派發），自動與手動派發共用名額。分支在背景與 lead 同時跑，完成後以訊息把回報送給 lead；回報截止（run deadline 減去驗證保留與 lead 收斂時間）到了就中止 |
-| `solverBranchHttpMode` | 分支對目標的 HTTP：`readonly`（預設，只有 `GET`／`HEAD`／`OPTIONS` 且無主體）或 `shared`（全部方法，需 `solverMaxBranches > 0`）。`shared` 時自動派發的分支可能在 lead 讀任何材料前就送出非唯讀請求 |
-| `solverBranchAutoStart` | `true`（預設，只在 `solverMaxBranches > 0` 時有效）：每題開始時由宿主在背景派出通用調查分支（數量取 `solverMaxBranches` 與可用角度數的較小者），lead 不等它們；回報以訊息送達（每則含說明最多 16 KiB）。`false`：只由 lead 自行呼叫 `ctf_solver_branch_run` |
+| `solverMaxBranches` | 同時在途的分支求解者上限（0–5，預設 0＝不提供 `ctf_solver_branch_run`／`ctf_solver_branch_cancel`，也不自動派發），自動與手動派發共用名額。分支在背景與 lead 同時跑，完成後以訊息把回報送給 lead；回報截止（run deadline 減去驗證保留與 lead 收斂時間）到了就中止 |
+| `solverBranchHttpMode` | 分支對目標的 HTTP：`readonly`（預設，只有 `GET`／`HEAD`／`OPTIONS` 且無主體）或 `shared`（需 `solverMaxBranches > 0`）。`shared` 只是允許 lead 在派發時為個別分支要求全部方法：開場自動分支一律唯讀，lead 派出的分支省略 `http_mode` 也是唯讀，只有帶 `http_mode: 'shared'` 的分支能送非唯讀請求。`readonly` 時工具參數裡沒有 `http_mode` |
+| `solverBranchAutoStart` | `true`（預設，只在 `solverMaxBranches > 0` 時有效）：每題開始時由宿主在背景派出快速偵察分支（Wave 1：思考關閉、唯讀、短時間盒，角度只做盤點與觀察），lead 不等它們；回報以訊息送達（每則含說明最多 16 KiB）。數量取 `solverBranchAutoMaxCount`、可用角度數、`solverMaxBranches` 減去保留名額（`solverMaxBranches ≥ 2` 時留 1 個給 lead）三者的最小值。`false`：只由 lead 自行呼叫 `ctf_solver_branch_run` |
+| `solverBranchAutoTimeoutMs` | Wave 1 的時間盒（30000–180000 毫秒，預設 90000），仍受回報截止夾限 |
+| `solverBranchAutoMaxCount` | Wave 1 最多派幾支（1–5，預設 2） |
 | `maxConcurrentModelRequests` | 一個 run 同時在途的模型請求上限（1–16）；批次按並發名額均分。省略時：啟用分支以 `min(16, solverMaxBranches + 2)` 排隊（容得下一題的 lead、全部分支與 verifier），未啟用不限 |
 
 `maxObservableTokens` 是軟上限：請求准入時只預留輸出上限，input（不含快取讀寫）在結算時才計入。超限後拒絕後續准入；超額上界是當時在途請求的未快取 input 總和，同時在途的會話越多，超額可能越大。供應商沒回報用量時，已計的 token 只是下界，實際超額可能更高。
@@ -37,7 +39,7 @@
 啟用分支時的保留位與取捨：
 
 - 每題同時在途的 job 上限 8，分支最多占 6，其餘 2 個由 lead 與 verifier 共用。分支占滿 6 個時：lead 沒有在途 job，verifier 可開 2 個；lead 占 1 個，verifier 只剩 1 個；lead 占 2 個，verifier 會被拒（`challenge job limit`）。每題在途的目標 HTTP 請求上限 8，分支最多占 6，其餘留給 lead。
-- 分支沒有子上限，跑得久的分支持續消耗共用的模型請求、token、job 與 hop。模型呼叫或 token 共用上限用盡會以 `budget_exceeded` 停止整個 run；job 用盡只拒絕新 job（其他工具仍可用），hop 用盡只拒絕新 HTTP hop，都不會停止 run。token 上限小時尤其要注意：每個在途請求先按輸出上限預留 token，多個會話同時在途時預留相加，可能提早以 `budget_exceeded` 停止。
+- 分支沒有子上限，跑得久的分支持續消耗共用的模型請求、token、job 與 hop（lead 可用 `ctf_solver_branch_cancel` 提前停掉在途分支）。模型呼叫或 token 共用上限用盡會以 `budget_exceeded` 停止整個 run；job 用盡只拒絕新 job（其他工具仍可用），hop 用盡只拒絕新 HTTP hop，都不會停止 run。token 上限小時尤其要注意：每個在途請求先按輸出上限預留 token，多個會話同時在途時預留相加，可能提早以 `budget_exceeded` 停止。
 - 模型名額由本 run 的 lead、分支與 verifier 共用。批次中每個 run 只用自己的份額，不跨題排隊。
 - lead 與分支擷取的 HTTP 回應（每次最多 4 MiB）整題保留在宿主記憶體，供發布與提交來源紀錄使用。`maxHttpHops` 調得很大前，先估算宿主記憶體。
 - 要以牆鐘作為唯一硬限制的評測，需把 `maxObservableTokens`、`maxSteps`、`maxToolJobs`、`maxHttpHops` 設得很大。這等於關閉 token 保護，真實 run 前須有使用者當次的明確授權。
@@ -84,7 +86,8 @@ callback 與連線：
 }
 ```
 
-- `model` 是 `provider/model[#思考層級]`，省略層級等於 `off`；`agents` 只接受 `solver`、`branch` 與 `verifier`，用來替該角色換模型。`branch` 省略時沿用 `solver` 的覆寫，再退回 `model`。
+- `model` 是 `provider/model[#思考層級]`，省略層級等於 `off`；`agents` 只接受 `solver`、`branch`、`branchFast`、`branchDeep` 與 `verifier`，用來替該角色換模型。
+- 分支依派發的 `mode` 取模型。`deep`：`branchDeep` → `branch` → `solver` → `model`，思考層級是引用的 `#` 層級（省略即 `off`）；進入回報保留時段會切到 `off`。`fast`：`branchFast` → `branch` → `solver` → `model`，宿主一律以 `off` 執行，引用的層級不採用。`branchFast` 只能寫 `#off` 或省略層級，且模型必須支援 `off`；啟用分支時，兩種 `mode` 實際取到的模型都必須支援 `off`（模型的 `thinkingLevelMap.off` 不得為 `null`），否則啟動前拒絕。
 - `api` 可為 `openai-completions`、`openai-responses` 或 `anthropic-messages`。
 - `contextWindow` 是輸入與輸出共用的視窗，`maxTokens` 是單次輸出上限；不可把兩者設成同一個值（例如都設 384000），否則沒有輸入空間。接近壓縮門檻時，Pi 會依剩餘視窗把實際要求的輸出上限收緊。
 - 金鑰與憑證性質的標頭只能寫環境變數引用。啟動時從目前目錄的 `.env` 補上未設定的變數。

@@ -42,11 +42,16 @@ export interface PiProvider {
   readonly limitFields: Readonly<Record<string, LimitField>>;
   readonly timeouts: ProviderTimeouts;
 }
+const AGENT_KEYS = ['solver', 'branch', 'branchFast', 'branchDeep', 'verifier'] as const;
+export type AgentKey = typeof AGENT_KEYS[number];
 export interface LoadedPiConfig {
   readonly model: string;
   readonly providers: Readonly<Record<string, PiProvider>>;
-  /** 角色專用模型；沒列的角色用 `model`，branch 沒列時先沿用 solver 的。 */
-  readonly agents: Readonly<Partial<Record<'solver' | 'branch' | 'verifier', string>>>;
+  /**
+   * 角色專用模型；沒列的角色用 `model`。分支依 `mode` 取 `branchFast`／`branchDeep`，再退回 `branch` → `solver` → `model`
+   *（`resolveBranchModel`）。
+   */
+  readonly agents: Readonly<Partial<Record<AgentKey, string>>>;
   /** 所有被引用的值，供輸出遮蔽。 */
   readonly secrets: readonly string[];
 }
@@ -432,25 +437,72 @@ export function parseModelRef(model: unknown): ModelRef {
   return { providerID, modelID, variant };
 }
 
-const formatModelRef = (ref: ModelRef) => `${ref.providerID}/${ref.modelID}${ref.variant ? `#${ref.variant}` : ''}`;
+export const formatModelRef = (ref: ModelRef): string => `${ref.providerID}/${ref.modelID}${ref.variant ? `#${ref.variant}` : ''}`;
 
-/** 與 Pi 的 `getSupportedThinkingLevels` 一致：不支援的層級 Pi 會靜默換成別的，所以在設定期拒絕。 */
-function supportsThinkingLevel(model: ParsedModel, level: ModelThinkingLevel): boolean {
+/** 與 Pi 的 `getSupportedThinkingLevels` 一致：不支援的層級 Pi 會靜默換成別的，所以在啟動前拒絕。 */
+function modelSupports(model: { reasoning: boolean; thinkingLevelMap?: ThinkingLevelMap | undefined }, level: ModelThinkingLevel): boolean {
   if (!model.reasoning) return level === 'off';
   const mapped = model.thinkingLevelMap?.[level];
   if (mapped === null) return false;
   return level === 'xhigh' || level === 'max' ? mapped !== undefined : true;
 }
 
-/** 預設與角色指定的模型必須已宣告；variant 是思考層級。 */
-function usableModel(value: unknown, field: string, providers: readonly ParsedProvider[]): string {
+/** 已轉換的設定裡，這個引用的模型是否支援該思考層級；準備階段用它核對分支實際會取用的模型。 */
+export function supportsThinkingLevel(pi: Pick<LoadedPiConfig, 'providers'>, ref: string, level: ModelThinkingLevel): boolean {
+  const { providerID, modelID } = parseModelRef(ref);
+  const model = pi.providers[providerID]?.registration.models?.find((item) => item.id === modelID);
+  return !!model && 'reasoning' in model && modelSupports(model, level);
+}
+
+/** 預設與角色指定的模型必須已宣告。 */
+function declaredModel(value: unknown, field: string, providers: readonly ParsedProvider[]): { ref: ModelRef; model: ParsedModel } {
   const ref = parseModelRef(value);
   const model = providers.find((provider) => provider.id === ref.providerID)?.models.find((item) => item.id === ref.modelID);
   if (!model) throw blocked(`${field} is not a declared model`);
-  if (ref.variant !== undefined && !supportsThinkingLevel(model, ref.variant)) {
+  return { ref, model };
+}
+
+/** 引用的 variant 是思考層級，模型必須支援。 */
+function usableModel(value: unknown, field: string, providers: readonly ParsedProvider[]): string {
+  const { ref, model } = declaredModel(value, field, providers);
+  if (ref.variant !== undefined && !modelSupports(model, ref.variant)) {
     throw blocked(`${field} requests a thinking level the model does not support`);
   }
   return formatModelRef(ref);
+}
+
+/**
+ * `branchFast` 的思考層級由宿主固定為 `off`：其他 variant 一律拒絕，免得設定者以為 fast 會用那個層級；
+ * 模型把 `off` 標為不支援時 Pi 會靜默換層級，同樣拒絕。
+ */
+function fastModel(value: unknown, field: string, providers: readonly ParsedProvider[]): string {
+  const { ref, model } = declaredModel(value, field, providers);
+  if (ref.variant !== undefined && ref.variant !== 'off') throw blocked(`${field} must use #off or no thinking level`);
+  if (!modelSupports(model, 'off')) throw blocked(`${field} does not support thinking level off; fast branches need it`);
+  return formatModelRef(ref);
+}
+
+export type BranchMode = 'fast' | 'deep';
+/** 一個分支實際使用的模型引用與思考層級。 */
+export interface BranchModelRef {
+  ref: ModelRef;
+  /** 會話初始思考層級；fast 一律 `off`。 */
+  thinking: ModelThinkingLevel;
+  /** `forced_off`：fast 的引用帶了 variant，宿主改用 `off`。 */
+  thinkingSource: 'config' | 'forced_off';
+  /** 引用來自哪個設定鍵；啟動前的 `off` 支援核對用它指出要改哪裡。 */
+  field: `agents.${'branchFast' | 'branchDeep' | 'branch' | 'solver'}` | 'model';
+}
+
+/**
+ * deep：`branchDeep` → `branch` → `solver` → `model`，層級取 variant（省略即 `off`）。
+ * fast：`branchFast` → `branch` → `solver` → `model`，層級由宿主固定為 `off`，引用帶的 variant 不採用。
+ */
+export function resolveBranchModel(pi: Pick<LoadedPiConfig, 'model' | 'agents'>, mode: BranchMode): BranchModelRef {
+  const key = ([mode === 'fast' ? 'branchFast' : 'branchDeep', 'branch', 'solver'] as const).find((name) => pi.agents[name] !== undefined);
+  const ref = parseModelRef(key ? pi.agents[key] : pi.model), field = key ? `agents.${key}` as const : 'model';
+  if (mode === 'deep') return { ref, thinking: ref.variant ?? 'off', thinkingSource: 'config', field };
+  return { ref: { ...ref, variant: 'off' }, thinking: 'off', thinkingSource: ref.variant === undefined ? 'config' : 'forced_off', field };
 }
 
 // -- 組裝 --------------------------------------------------------------------------------------------------------
@@ -487,13 +539,17 @@ function providerRegistration(provider: ParsedProvider, host: HostEnvironment): 
   };
 }
 
+const isAgentKey = (value: string): value is AgentKey => AGENT_KEYS.some((key) => key === value);
+
 /** 角色 → 模型引用；取樣參數寫在模型上。 */
 function agentModels(value: unknown, providers: readonly ParsedProvider[]): Record<string, string> {
   if (value === undefined) return {};
   if (!isPlainObject(value)) throw blocked('agents must be an object');
   return Object.fromEntries(Object.entries(value).map(([name, settings]) => {
-    if (name !== 'solver' && name !== 'branch' && name !== 'verifier') throw blocked(`agents.${name} is not a product role (solver, branch, verifier)`);
-    return [name, usableModel(strictObject(settings, `agents.${name}`, ['model']).model, `agents.${name}.model`, providers)];
+    if (!isAgentKey(name)) throw blocked(`agents.${name} is not a product role (${AGENT_KEYS.join(', ')})`);
+    const model = strictObject(settings, `agents.${name}`, ['model']).model;
+    const check = name === 'branchFast' ? fastModel : usableModel;
+    return [name, check(model, `agents.${name}.model`, providers)];
   }));
 }
 

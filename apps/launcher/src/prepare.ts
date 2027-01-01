@@ -18,7 +18,7 @@ import { git, inside, nearest, resolveReal } from './files.js';
 import { assertHostJobsAllowed, resolveHostEnvironment, type HostEnvironment } from './host-env.js';
 import { DEPS_MOUNT } from './job-tools.js';
 import type { LaunchOptions } from './launch.js';
-import { loadPiConfig, type LoadedPiConfig } from './pi-config.js';
+import { formatModelRef, loadPiConfig, resolveBranchModel, supportsThinkingLevel, type LoadedPiConfig } from './pi-config.js';
 import { effectiveDeployment, loadReleaseProfile, type DeploymentSettings, type ReleaseProfile } from './profile.js';
 import { prepareRun, type PreparedChallenge } from './run-prep.js';
 import { validateSkillRouteRules } from './skill-routing.js';
@@ -160,7 +160,21 @@ async function locate(options: Pick<LaunchOptions, 'product' | 'runsRoot'>, prof
   return { productDir, pi, runsRoot };
 }
 
+/**
+ * 啟用分支時，兩種 mode 實際取用的模型都必須能關閉思考：fast 以 `off` 開會話，deep 在軟截止切到 `off`。
+ * 模型把 `off` 標為不支援時 Pi 會靜默換成別的層級，所以在啟動前拒絕。
+ */
+function assertBranchModels(pi: LoadedPiConfig): void {
+  const fast = resolveBranchModel(pi, 'fast');
+  if (!supportsThinkingLevel(pi, formatModelRef(fast.ref), 'off')) throw new Blocked(`${fast.field} does not support thinking level off; fast branches need it`);
+  const deep = resolveBranchModel(pi, 'deep');
+  if (!supportsThinkingLevel(pi, formatModelRef(deep.ref), 'off')) {
+    throw new Blocked('enabling branches requires the deep branch model to support thinking level off (soft-deadline downgrade); point agents.branchDeep at a model with off enabled');
+  }
+}
+
 async function completeAssets(options: Pick<LaunchOptions, 'toolImage'>, profile: ReleaseProfile, location: Location, deployment: DeploymentSettings, callbackToken: string | undefined, hostEnv: HostEnvironment): Promise<SharedReadOnlyAssets> {
+  if (profile.budget.solverMaxBranches > 0) assertBranchModels(location.pi);
   const secrets = [...location.pi.secrets, ...(callbackToken ? [callbackToken] : [])];
   const { skillRoot, ...prompts } = await loadPrompts(location.productDir, secrets, profile.budget.solverMaxBranches > 0);
   const image = options.toolImage ? await inspectToolImage(options.toolImage, hostEnv) : undefined;

@@ -37,7 +37,7 @@ it('每個角色只拿得到自己的工具；預設關閉的能力不會出現�
 });
 
 const isBranch = (request: ChatRequest) => systemText(request).includes('角色：branch');
-const branchRun = (name: string) => call('ctf_solver_branch_run', { branches: [{ name, hypothesis: '假設', focus: '焦點' }] });
+const branchRun = (name: string, extra: Record<string, unknown> = {}) => call('ctf_solver_branch_run', { branches: [{ name, hypothesis: '假設', focus: '焦點', ...extra }] });
 const branchReport = () => call('ctf_branch_report', { status: 'inconclusive', summary: '完成', findings: [] });
 
 /** 授權目標替身：記下每個請求的方法、路徑與 cookie；`/login` 設定 cookie。 */
@@ -58,17 +58,18 @@ async function cookieTarget() {
 
 it('預設不啟用分支：lead 沒有 ctf_solver_branch_run', async () => {
   const { received } = await offlineRun(temp, () => ({ text: '停止' }));
-  expect(received[0]!.body.tools!.map(t => t.function.name)).not.toContain('ctf_solver_branch_run');
+  for (const tool of ['ctf_solver_branch_run', 'ctf_solver_branch_cancel']) expect(received[0]!.body.tools!.map(t => t.function.name)).not.toContain(tool);
 });
 
 it('唯讀分支只有自己的工具；lead 專屬呼叫不執行；HTTP 只有 GET／HEAD／OPTIONS 且沒有請求主體', async () => {
   const target = await cookieTarget();
-  const forbidden = ['ctf_package_publish', 'ctf_package_read', 'ctf_verify_candidate', 'ctf_completion_request', 'ctf_solver_branch_run', 'ctf_note_write', 'ctf_exploration_plan', 'ctf_callback_create', 'ctf_experience_search'];
+  const forbidden = ['ctf_package_publish', 'ctf_package_read', 'ctf_verify_candidate', 'ctf_completion_request', 'ctf_solver_branch_run', 'ctf_solver_branch_cancel', 'ctf_note_write', 'ctf_exploration_plan', 'ctf_callback_create', 'ctf_experience_search'];
   const attempts = [...forbidden.map(name => ({ name, arguments: {} })), { name: 'ctf_http_request', arguments: { url: `${target.url}/x`, method: 'POST' } }, { name: 'ctf_http_request', arguments: { url: `${target.url}/x`, body: 'b' } }];
   const { received, view } = await offlineRun(temp, request => {
     if (!isBranch(request)) return calledTools(request).length ? { text: '停止' } : branchRun('ro');
     return calledTools(request).length ? branchReport() : { toolCalls: attempts };
   }, { budget: { solverMaxBranches: 2, solverBranchAutoStart: false, allowHttpBatch: true, allowHttpBodyPacing: true, maxContinuations: 0 }, profile: { challenges: target.challenges, deployment: { mode: 'local-docker' } } });
+  expect(received.find(r => !isBranch(r.body))!.body.tools!.map(t => t.function.name)).toEqual(expect.arrayContaining(['ctf_solver_branch_run', 'ctf_solver_branch_cancel']));
   const branch = received.find(r => isBranch(r.body))!.body.tools! as { function: { name: string; parameters: { properties: Record<string, any> } } }[];
   expect(branch.map(t => t.function.name).sort()).toEqual(['ctf_artifact_publish', 'ctf_artifact_read', 'ctf_branch_report', 'ctf_http_batch', 'ctf_http_request', 'ctf_job_cancel', 'ctf_job_read', 'ctf_job_run',
     'ctf_workspace_diff', 'ctf_workspace_list', 'ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_view', 'ctf_workspace_write', 'skill']);
@@ -85,17 +86,18 @@ it('唯讀分支只有自己的工具；lead 專屬呼叫不執行；HTTP 只有
   expect(target.seen).toEqual([]);
 });
 
-it('shared 模式放行 POST；各分支與 lead 仍是獨立 cookie 與私有 work/', async () => {
+it('shared 模式下 lead 明確要求 shared 的分支放行 POST；各分支與 lead 仍是獨立 cookie 與私有 work/', async () => {
   const target = await cookieTarget();
   const request = (path: string, extra: Record<string, unknown> = {}) => ({ name: 'ctf_http_request', arguments: { url: `${target.url}${path}`, ...extra } });
   const { view } = await offlineRun(temp, (received): ScriptedReply => {
     const step = calledTools(received).length;
     if (!isBranch(received)) {
       // 分支在背景跑：名額只有 1，等 a 回報後才派得出 b；兩者都回報後 lead 才自己發請求。
-      const reported = (session: string) => JSON.stringify(received.messages).includes(session);
-      if (!step) return branchRun('a');
+      // 派發結果本身也帶會話 id，只認分支回報訊息。
+      const reported = (session: string) => received.messages.some(m => { const text = JSON.stringify(m.content); return m.role === 'user' && text.includes('## 分支回報') && text.includes(session); });
+      if (!step) return branchRun('a', { http_mode: 'shared' });
       if (!reported('offline-sum-branch-1-1')) return { text: '等分支回報' };
-      if (step === 1) return branchRun('b');
+      if (step === 1) return branchRun('b', { http_mode: 'shared' });
       if (!reported('offline-sum-branch-2-1')) return { text: '等分支回報' };
       return step === 2 ? { toolCalls: [request('/lead')] } : { text: '停止' };
     }
@@ -114,6 +116,37 @@ it('shared 模式放行 POST；各分支與 lead 仍是獨立 cookie 與私有 w
   const reads = view.events.filter(e => e.type === 'tool.end' && e.session === 'offline-sum-branch-2-1' && e.tool === 'ctf_workspace_read');
   expect(reads.map(e => e.isError)).toEqual([true, true]);
   expect(JSON.stringify(reads)).not.toContain('a-only');
+});
+
+it('shared profile 的開場偵察分支仍唯讀；同一批只有明確要求 shared 的分支能寫入', async () => {
+  const target = await cookieTarget();
+  const post = (path: string) => ({ name: 'ctf_http_request', arguments: { url: `${target.url}${path}`, method: 'POST', body: 'x' } });
+  const { view } = await offlineRun(temp, request => {
+    if (!isBranch(request)) return calledTools(request).length ? { text: '停止' } : call('ctf_solver_branch_run', { branches: [
+      { name: 'writer', hypothesis: 'h', focus: 'f', http_mode: 'shared' }, { name: 'reader', hypothesis: 'h', focus: 'f' }
+    ] });
+    if (calledTools(request).length) return branchReport();
+    const task = JSON.stringify(request.messages.find(m => m.role === 'user')?.content);
+    return { toolCalls: [post(task.includes('分支 writer）') ? '/writer' : task.includes('分支 reader）') ? '/reader' : '/auto')] };
+  }, { budget: { solverMaxBranches: 5, solverBranchHttpMode: 'shared', maxContinuations: 0 }, profile: { challenges: target.challenges } });
+  const dispatched = view.events.filter(e => e.type === 'handoff.dispatch');
+  const auto = dispatched.filter(e => e.wave === 1);
+  expect(auto.length).toBeGreaterThan(0);
+  expect(auto.map(e => e.httpMode)).toEqual(auto.map(() => 'readonly'));
+  expect(Object.fromEntries(dispatched.filter(e => e.wave === 2).map(e => [String(e.name), e.httpMode]))).toEqual({ writer: 'shared', reader: 'readonly' });
+  expect(target.seen.map(r => `${r.method} ${r.path}`)).toEqual(['POST /writer']);
+  expect(view.events.find(e => e.type === 'branch.batch' && e.trigger === 'lead')).toMatchObject({ httpMode: 'mixed' });
+});
+
+it('readonly profile 不接受 http_mode：整個呼叫不執行、不派任何分支', async () => {
+  for (const mode of ['shared', 'readonly']) {
+    const { view } = await offlineRun(temp, request => calledTools(request).length ? { text: '停止' } : branchRun('x', { http_mode: mode }),
+      { budget: { solverMaxBranches: 1, solverBranchAutoStart: false, maxContinuations: 0 } });
+    const [run] = view.events.filter(e => e.type === 'tool.end' && e.tool === 'ctf_solver_branch_run');
+    expect(run, mode).toMatchObject({ executed: false, isError: true });
+    expect(String(run!.result), mode).toContain('denied: argument');
+    expect(view.events.filter(e => e.type === 'handoff.dispatch'), mode).toEqual([]);
+  }
 });
 
 it('不合法的呼叫不執行：越界路徑、錯誤型別、未知欄位與不存在的工具', async () => {

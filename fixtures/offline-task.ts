@@ -44,14 +44,14 @@ export const judge: CompletionJudge = {
 };
 
 /** 在 `directory` 寫出材料、題目清單、模型設定與 profile，回傳 `launch()` 的參數。 */
-export async function offlineTask(directory: string, modelUrl: string, extra: { budget?: Record<string, unknown>; profile?: Record<string, unknown>; model?: Record<string, unknown> } = {}): Promise<LaunchOptions> {
+export async function offlineTask(directory: string, modelUrl: string, extra: { budget?: Record<string, unknown>; profile?: Record<string, unknown>; model?: Record<string, unknown>; agents?: Record<string, unknown> } = {}): Promise<LaunchOptions> {
   await mkdir(directory, { recursive: true });
   const write = (name: string, value: unknown) => writeFile(join(directory, name), typeof value === 'string' ? value : JSON.stringify(value, null, 2));
   process.env.OFFLINE_MODEL_KEY = 'offline-model-key-0123456789';
   await write('numbers.txt', `${NUMBERS.slice(0, 3).join(' ')}\n${NUMBERS.slice(3).join(' ')}\n`);
   await write('challenges.json', { challenges: [{ id: 'offline-sum', title: '整數加總', statement: '把 numbers.txt 內所有整數加總，答案格式為 sum=<總和>。', materials: ['numbers.txt'] }] });
   await write('pi.json', { model: 'scripted/demo', providers: { scripted: { api: 'openai-completions', baseUrl: modelUrl, apiKey: '$OFFLINE_MODEL_KEY',
-    models: { demo: { contextWindow: 128_000, maxTokens: 4000, ...extra.model } } } } });
+    models: { demo: { contextWindow: 128_000, maxTokens: 4000, ...extra.model } } } }, ...(extra.agents ? { agents: extra.agents } : {}) });
   await write('profile.json', { profileId: 'offline-demo', pi: { configPath: 'pi.json' }, challenges: 'challenges.json',
     budget: { wallClockMs: 60_000, maxSteps: 30, maxToolJobs: 5, maxObservableTokens: 200_000, maxProviderRetries: 1, maxContinuations: 1, ...extra.budget }, ...extra.profile });
   return { profile: join(directory, 'profile.json'), runsRoot: join(directory, 'runs'), experience: 'isolated', completionJudges: { 'offline-sum': judge } };

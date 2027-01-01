@@ -84,11 +84,17 @@ export interface Budget {
   solverMaxBranches: number;
   /** 分支的目標 HTTP：`readonly` 只放行 GET／HEAD／OPTIONS 且無 body；`shared` 需明確開啟。 */
   solverBranchHttpMode: BranchHttpMode;
-  /** 由宿主在背景先派一批通用調查分支、與 lead 同時執行；省略為 true，`solverMaxBranches` 為 0 時沒有效果。 */
+  /** 由宿主在背景先派一批快速偵察分支（Wave 1）、與 lead 同時執行；省略為 true，`solverMaxBranches` 為 0 時沒有效果。 */
   solverBranchAutoStart: boolean;
+  /** Wave 1 的時間盒（毫秒），仍受回報截止夾限；省略取 `BRANCH_AUTO_DEFAULTS`。 */
+  solverBranchAutoTimeoutMs?: number;
+  /** Wave 1 最多派發數，仍受可用角度與保留給 lead 的名額夾限；省略取 `BRANCH_AUTO_DEFAULTS`。 */
+  solverBranchAutoMaxCount?: number;
   /** 整個 run 同時在途的模型請求上限；省略且未啟用分支時不排隊。 */
   maxConcurrentModelRequests?: number;
 }
+
+export const BRANCH_AUTO_DEFAULTS = { timeoutMs: 90_000, maxCount: 2 } as const;
 
 export type BranchHttpMode = 'readonly' | 'shared';
 
@@ -114,7 +120,9 @@ const OPTIONAL: Record<string, Range> = {
   modelRequestTimeoutMs: { min: 1, max: TIMER_MAX }, modelHeaderTimeoutMs: { min: 1, max: TIMER_MAX }, modelStreamIdleTimeoutMs: { min: 1, max: TIMER_MAX },
   maxProviderRetries: { min: 0, max: 10, default: 3 }, maxContinuations: { min: 0, max: 20, default: 2 },
   callbackMaxActivePerSession: { min: 1, max: 6, default: 4 },
-  solverMaxBranches: { min: 0, max: 5, default: 0 }, maxConcurrentModelRequests: { min: 1, max: 16 }
+  solverMaxBranches: { min: 0, max: 5, default: 0 }, maxConcurrentModelRequests: { min: 1, max: 16 },
+  solverBranchAutoTimeoutMs: { min: 30_000, max: 180_000, default: BRANCH_AUTO_DEFAULTS.timeoutMs },
+  solverBranchAutoMaxCount: { min: 1, max: 5, default: BRANCH_AUTO_DEFAULTS.maxCount }
 };
 const FLAGS = ['allowHttpBatch', 'allowHttpBodyPacing', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'allowAsyncJobs', 'requireVerification'];
 export const BUDGET_FIELDS: readonly string[] = [...Object.keys(REQUIRED), ...Object.keys(OPTIONAL), ...FLAGS, 'solverBranchHttpMode', 'solverBranchAutoStart'];

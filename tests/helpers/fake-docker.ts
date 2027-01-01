@@ -46,6 +46,13 @@ if (command === 'exec') {
 if (command === 'rm') {
   const marker = path.join(dir, 'fail-rm'), fragment = fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : '';
   const names = argv.slice(2), stuck = names.filter(name => fragment && name.includes(fragment));
+  const slow = path.join(dir, 'slow-rm.json');
+  if (fs.existsSync(slow)) {
+    const { match, ms } = JSON.parse(fs.readFileSync(slow, 'utf8'));
+    // 只拖第一次命中的移除。
+    const claim = () => { try { fs.writeFileSync(path.join(dir, 'slowed'), '', { flag: 'wx' }); return true; } catch { return false; } };
+    if (names.some(name => name.includes(match)) && claim()) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  }
   for (const name of names) if (!stuck.includes(name)) fs.rmSync(live(name), { force: true });
   if (stuck.length) fail('Error response from daemon: removal failed');
   process.exit(0);
@@ -67,8 +74,10 @@ export function fakeDocker(temp: TempCleanup) {
     /** 假指令的路徑；能指定 `docker` 的呼叫端直接用它，不靠 PATH。 */
     bin: join(dir, 'docker'),
     calls: (): string[][] => existsSync(join(dir, 'calls.jsonl')) ? readFileSync(join(dir, 'calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[]) : [],
-    /** 之後移除名稱含 `fragment` 的容器會失敗。 */
+    /** 之後移除名稱含 `fragment` 的容器會失敗；空字串解除。 */
     failRemoval: (fragment: string) => writeFileSync(join(dir, 'fail-rm'), fragment),
+    /** 第一次移除名稱含 `fragment` 的容器會拖 `ms` 毫秒。 */
+    slowRemoval: (fragment: string, ms: number) => writeFileSync(join(dir, 'slow-rm.json'), JSON.stringify({ match: fragment, ms })),
     /** 之後的材料掃描回傳這個合成結果。 */
     scanResult: (value: unknown) => writeFileSync(join(dir, 'scan.json'), JSON.stringify(value)),
     /** 之後的材料掃描停住（直到呼叫端中止它）；`scanning()` 表示已有一個停住。 */

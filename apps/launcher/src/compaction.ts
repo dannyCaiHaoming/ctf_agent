@@ -5,6 +5,7 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { contentText, type AssistantMessage, type ImageContent, type TextContent } from '@earendil-works/pi-ai';
 import { convertToLlm } from '@earendil-works/pi-coding-agent';
+import type { BranchMode } from './pi-config.js';
 
 export const COMPACTION_POLICY = {
   /**
@@ -191,7 +192,7 @@ export function explorationBody({ goal, action, premise, summary }: { goal: stri
   return `${goal}${action ? `｜動作：${action}` : ''}${premise ? `｜前提：${premise}` : ''}${summary ? `：${summary}` : ''}`;
 }
 
-const oneLine = (text: string) => text.replace(/\s+/g, ' ');
+export const oneLine = (text: string) => text.replace(/\s+/g, ' ');
 
 /**
  * 摘要輸入裡的宿主狀態。全部放得下就不裁；超過上限時各分區輪流取（單筆最多占四分之一）並寫明省略筆數：
@@ -338,6 +339,24 @@ export function formatBranchIndex(branches: readonly BranchIndexEntry[], maxByte
   for (let count = newest.length - 1; count > 0; count--) {
     const text = render(count, 1, 0);
     if (Buffer.byteLength(text) <= limit) return text;
+  }
+  return undefined;
+}
+
+/** 仍在途的分支：只有宿主派發時登記的身分，不含假設、焦點或分支自述。 */
+export interface InflightBranch { session: string; name: string; batch: number; mode: BranchMode; wave: 1 | 2 }
+const INFLIGHT_HEADER = '## 仍在途分支（宿主列出；要提前停止用 ctf_solver_branch_cancel 指定會話 id）';
+
+/**
+ * 壓縮後重注的在途分支段落，是 lead 精準取消單一分支的依據。超過 `maxBytes` 時只保留最近派出的整行並寫明略去數；
+ * 一行都放不下就回傳 undefined。
+ */
+export function formatInflightBranches(list: readonly InflightBranch[], maxBytes: number = Number.POSITIVE_INFINITY): string | undefined {
+  const lines = list.map(b => `- ${b.session}「${oneLine(b.name)}」批次 #${b.batch}（${b.mode}）`);
+  for (let count = lines.length; count > 0; count--) {
+    const omitted = lines.length - count;
+    const text = [INFLIGHT_HEADER, ...lines.slice(omitted), ...(omitted ? [`（另有 ${omitted} 個較早派出的在途分支未列出）`] : [])].join('\n');
+    if (Buffer.byteLength(text) <= maxBytes) return text;
   }
   return undefined;
 }

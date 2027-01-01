@@ -6,7 +6,7 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import { uuidv7, type AssistantMessage } from '@earendil-works/pi-ai';
+import { uuidv7, type AssistantMessage, type ModelThinkingLevel } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, estimateTokens, type AgentSession, type AgentToolResult, type CompactionResult, type ExtensionContext, type ExtensionFactory, type SessionBeforeCompactEvent, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Check, Errors } from 'typebox/value';
 import { BudgetExceeded, type BudgetPort, type TokenUsage } from './budget.js';
@@ -70,6 +70,8 @@ export interface Agent {
   ask(text: string, purpose: string, extra?: Record<string, unknown>): Promise<Reply>;
   /** 本會話最後一段非空的模型文字（含中止時的部分內容）；`Reply.text` 只看最後一則回覆，中止時可能是空的。 */
   lastText(): string;
+  /** 呼叫 Pi 公開的 `AgentSession.setThinkingLevel`，回傳夾限後的有效層級；只對下一次請求生效，不改在途請求。 */
+  setThinkingLevel(level: ModelThinkingLevel): ModelThinkingLevel;
   abort(): Promise<void>;
   close(): void;
 }
@@ -522,6 +524,8 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
       };
     },
     lastText: () => lastNonEmptyText,
+    // 不傳 persist：只影響這個會話，不寫預設層級。
+    setThinkingLevel: level => { session.setThinkingLevel(level); return session.thinkingLevel; },
     abort: () => session.abort(),
     close() {
       try { options.onSessionEnd?.(); }

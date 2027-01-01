@@ -49,6 +49,20 @@ it('模型設定拒絕明文金鑰、未知角色與未宣告的模型', async (
   for (const value of [pi({}, { apiKey: 'plain-text-key-0123456789' }), pi({ agents: { coordinator: { model: 'x/m' } } }), pi({ model: 'x/other' })]) await expect(loadPiConfig(file(value))).rejects.toThrow();
 });
 
+it('agents.branchFast 只接受 off：其他 variant 或不支援 off 的模型拒絕；沒明寫時設定期不核對分支的 off 支援', async () => {
+  process.env.CONFIG_TEST_KEY = 'config-test-key-0123456789';
+  temp.register(() => { delete process.env.CONFIG_TEST_KEY; });
+  const limits = { contextWindow: 8000, maxTokens: 1000, reasoning: true };
+  const provider = { api: 'openai-completions', baseUrl: 'http://127.0.0.1:9/v1', apiKey: '$CONFIG_TEST_KEY', models: { m: limits, locked: { ...limits, thinkingLevelMap: { off: null } } } };
+  const load = (value: object) => loadPiConfig(file({ model: 'x/m', providers: { x: provider }, ...value }));
+  await expect(load({ agents: { branchFast: { model: 'x/m#off' }, branchDeep: { model: 'x/m#high' } } })).resolves.toMatchObject({ agents: { branchFast: 'x/m#off', branchDeep: 'x/m#high' } });
+  await expect(load({ agents: { branchFast: { model: 'x/m#high' } } })).rejects.toThrow('agents.branchFast.model must use #off or no thinking level');
+  await expect(load({ agents: { branchFast: { model: 'x/locked' } } })).rejects.toThrow('agents.branchFast.model does not support thinking level off; fast branches need it');
+  await expect(load({ agents: { branchDeep: { model: 'x/locked#off' } } })).rejects.toThrow('agents.branchDeep.model requests a thinking level the model does not support');
+  // 分支是否啟用由 profile 決定：lead 用不支援 off 的模型仍是合法設定。
+  await expect(load({ model: 'x/locked', agents: { solver: { model: 'x/locked#high' } } })).resolves.toMatchObject({ model: 'x/locked' });
+});
+
 it('分支與並發欄位：省略時不啟用也不設上限；超出範圍、未知模式與關閉分支時設 shared 都拒絕', async () => {
   const base = read('release-profile.example.json');
   const load = async (extra: object) => (await loadReleaseProfile(file({ ...base, budget: { ...base.budget, ...extra } }))).budget;
@@ -57,6 +71,13 @@ it('分支與並發欄位：省略時不啟用也不設上限；超出範圍、�
   expect(off).toMatchObject({ solverMaxBranches: 0, solverBranchHttpMode: 'readonly', solverBranchAutoStart: true });
   await expect(load({ solverMaxBranches: 2 })).resolves.toMatchObject({ solverBranchAutoStart: true });
   await expect(load({ solverMaxBranches: 2, solverBranchAutoStart: false })).resolves.toMatchObject({ solverBranchAutoStart: false });
+  // 開場偵察分支的時間盒與數量是選填鍵，省略取預設。
+  expect(off).toMatchObject({ solverBranchAutoTimeoutMs: 90_000, solverBranchAutoMaxCount: 2 });
+  await expect(load({ solverMaxBranches: 5, solverBranchAutoTimeoutMs: 30_000, solverBranchAutoMaxCount: 5 })).resolves.toMatchObject({ solverBranchAutoTimeoutMs: 30_000, solverBranchAutoMaxCount: 5 });
+  await expect(load({ solverBranchAutoTimeoutMs: 180_000, solverBranchAutoMaxCount: 1 })).resolves.toMatchObject({ solverBranchAutoTimeoutMs: 180_000 });
+  for (const extra of [{ solverBranchAutoTimeoutMs: 29_999 }, { solverBranchAutoTimeoutMs: 180_001 }, { solverBranchAutoTimeoutMs: 30_000.5 }, { solverBranchAutoMaxCount: 0 }, { solverBranchAutoMaxCount: 6 }]) {
+    await expect(load(extra), JSON.stringify(extra)).rejects.toThrow(`invalid budget.${Object.keys(extra)[0]}`);
+  }
   expect(off.maxConcurrentModelRequests).toBeUndefined();
   await expect(load({ solverMaxBranches: 5, solverBranchHttpMode: 'shared', maxConcurrentModelRequests: 16 })).resolves.toMatchObject({ solverMaxBranches: 5, solverBranchHttpMode: 'shared', maxConcurrentModelRequests: 16 });
   for (const [extra, pattern] of [
@@ -73,7 +94,7 @@ it('選填欄位的顯式 null 一律拒絕；shared 必須配正數 solverMaxBr
   for (const name of examples.filter(n => /^release-profile\..*example\.json$/.test(n))) expect(Check(schema, read(name)), name).toBe(true);
   const { properties, required } = schema.properties.budget as { properties: Record<string, { type?: string }>; required: string[] };
   const numeric = Object.entries(properties).filter(([key, field]) => (field.type === 'integer' || field.type === 'number') && !required.includes(key)).map(([key]) => key);
-  expect(numeric).toHaveLength(11);
+  expect(numeric).toHaveLength(13);
   for (const key of [...numeric, 'solverBranchHttpMode']) {
     await expect(loadReleaseProfile(file(profile({ [key]: null }))), key).rejects.toThrow(`invalid budget.${key}`);
     expect(Check(schema, profile({ [key]: null })), key).toBe(false);
